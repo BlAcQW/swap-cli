@@ -121,33 +121,75 @@ def frame_to_data_uri(frame: Any) -> str:
 
 
 # The first-frame edit must keep the customer's room. Measured 2026-12-01 on the
-# border strips (left, right, top) of camera frame vs edit: same room scored
-# 0.91-0.97, a different scene 0.28 or less.
-BACKGROUND_MATCH_MIN = 0.6
+# background strips of camera frame vs edit, over 33 same-room pairs (including
+# under-exposed frames, close-ups and plain walls) and 33 other-scene pairs:
+# same room scored 0.78 or more, another scene 0.09 or less.
+BACKGROUND_MATCH_MIN = 0.5
 ANCHOR_ATTEMPTS = 3
-_FLAT_STD = 6.0
+# A strip is "plain" when its texture is this small next to its brightness — a
+# ratio, so a dark (but textured) room isn't mistaken for a plain wall.
+_FLAT_RATIO = 0.05
+# Below this mean brightness a frame is under-exposed and its level says nothing.
+_DARK_LEVEL = 50.0
 
 
 def background_similarity(frame: Any, anchor: Any) -> float:
-    """How alike two images' backgrounds are (1 = same), from the strips where
-    the person isn't: the left and right sides and the top."""
+    """How alike two images' backgrounds are (1 = same), from where the person
+    isn't: the top, and the sides above shoulder height.
+
+    Exposure-proof: a webcam frame may be far darker than the edit made from it."""
     import numpy as np
 
     size = (96, 54)
     a = np.asarray(frame.convert("L").resize(size), np.float32)
     b = np.asarray(anchor.convert("L").resize(size), np.float32)
     h, w = a.shape
+    side_w, side_h = int(w * 0.22), int(h * 0.7)
     mask = np.zeros_like(a, bool)
-    mask[:, : int(w * 0.22)] = True
-    mask[:, w - int(w * 0.22) :] = True
+    mask[:side_h, :side_w] = True
+    mask[:side_h, w - side_w :] = True
     mask[: int(h * 0.18), :] = True
     sa, sb = a[mask], b[mask]
-    if sa.std() < _FLAT_STD or sb.std() < _FLAT_STD:
-        # A plain wall has no texture to correlate; compare brightness instead.
+
+    def plain(s: Any) -> bool:
+        return bool(s.std() < _FLAT_RATIO * max(float(s.mean()), 16.0))
+
+    if plain(sa) and plain(sb):
+        # Plain walls have no texture to correlate; compare brightness, when
+        # the frame is exposed well enough for that to mean anything.
+        if sa.mean() < _DARK_LEVEL:
+            return 1.0
         return float(max(0.0, 1.0 - abs(sa.mean() - sb.mean()) / 40.0))
+    if plain(sa) or plain(sb):
+        return 0.0  # a textured room can't turn into a plain backdrop, or back
+    # Correlation ignores brightness and contrast, so exposure doesn't matter.
     sa = (sa - sa.mean()) / sa.std()
     sb = (sb - sb.mean()) / sb.std()
     return float((sa * sb).mean())
+
+
+def frame_brightness(frame: Any) -> float:
+    """Mean brightness (0-255) of a camera frame (av.VideoFrame or ndarray)."""
+    import numpy as np
+
+    arr = frame.to_ndarray(format="rgb24") if hasattr(frame, "to_ndarray") else frame
+    return float(np.asarray(arr)[::8, ::8].mean())
+
+
+def _save_rejected_edit(frame_uri: str, image_uri: str, attempt: int) -> Path | None:
+    """Keep a rejected edit and the camera frame it came from on this computer,
+    so a failure can be looked at. Never fails the session."""
+    try:
+        import tempfile
+
+        folder = Path(tempfile.gettempdir()) / "swap-cli-eden"
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        _uri_to_image(frame_uri).save(folder / f"{stamp}-try{attempt}-camera.jpg", "JPEG")
+        _uri_to_image(image_uri).save(folder / f"{stamp}-try{attempt}-edit.jpg", "JPEG")
+        return folder
+    except Exception:
+        return None
 
 
 def data_uri_size(uri: str) -> tuple[int, int]:
@@ -416,6 +458,12 @@ def _tap_track(camera: Any) -> Any:
 
 # A camera frame older than this means no stream is pulling from the tap.
 FRESH_FRAME_S = 1.5
+# A webcam's first frames are dark or blank while auto-exposure settles (seen on
+# Windows). The first frame for Eden waits until the brightness holds steady.
+EXPOSURE_MIN_S = 1.0
+EXPOSURE_MAX_S = 4.0
+EXPOSURE_WINDOW = 6  # frames
+EXPOSURE_STEADY = 3.0  # brightness swing across the window, out of 255
 # No output frame for this long while live → the stream died silently.
 STALL_S = 20.0
 WATCHDOG_EVERY_S = 5.0
@@ -458,6 +506,7 @@ class EdenConnection:
         # through negotiation must not leave a paid runner stream behind.
         self._pcs: set[Any] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._exposure_settled = False
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.ensure_future(coro)
@@ -469,13 +518,38 @@ class EdenConnection:
         with suppress(Exception, asyncio.CancelledError):
             await pc.close()
 
-    async def _current_frame(self) -> Any:
-        """A fresh camera frame. Uses what the live stream last sent; reads the
-        camera directly when nothing is pulling (before connect, mid-reconnect)."""
+    async def _current_frame(self, newer_than: float = 0.0) -> Any:
+        """A fresh camera frame, taken after `newer_than` (a monotonic time).
+        Uses what the live stream last sent; reads the camera directly when
+        nothing is pulling (before connect, mid-reconnect)."""
         tap = self.tap
-        if tap.last is not None and time.monotonic() - tap.last_at <= FRESH_FRAME_S:
+        if (
+            tap.last is not None
+            and tap.last_at > newer_than
+            and time.monotonic() - tap.last_at <= FRESH_FRAME_S
+        ):
             return tap.last
+        if not self._exposure_settled:
+            frame = await self._settled_frame()
+            self._exposure_settled = True
+            return frame
         return await tap.recv()
+
+    async def _settled_frame(self) -> Any:
+        """A frame from a camera that has just opened, taken once auto-exposure
+        has settled: after EXPOSURE_MIN_S, when the brightness of the last few
+        frames holds steady — or at EXPOSURE_MAX_S regardless."""
+        from collections import deque
+
+        start = time.monotonic()
+        recent: deque[float] = deque(maxlen=EXPOSURE_WINDOW)
+        while True:
+            frame = await self.tap.recv()
+            recent.append(frame_brightness(frame))
+            elapsed = time.monotonic() - start
+            steady = len(recent) == EXPOSURE_WINDOW and max(recent) - min(recent) <= EXPOSURE_STEADY
+            if elapsed >= EXPOSURE_MAX_S or (elapsed >= EXPOSURE_MIN_S and steady):
+                return frame
 
     async def _make_anchor(self, reference_uri: str | None) -> str | None:
         """The camera frame with only the person replaced, sized for Eden.
@@ -486,23 +560,26 @@ class EdenConnection:
         if not reference_uri:
             return None
         self._notify("Preparing your look…")
-        frame_uri = frame_to_data_uri(await self._current_frame())
-        frame_img = _uri_to_image(frame_uri)
         best = 0.0
+        taken_at = 0.0
         for attempt in range(1, ANCHOR_ATTEMPTS + 1):
+            # A new frame each time: the last one may have been the problem.
+            frame_uri = frame_to_data_uri(await self._current_frame(newer_than=taken_at))
+            taken_at = self.tap.last_at
             image, scene = await self._signaling.first_frame(
                 frame_uri, reference_uri, data_uri_size(frame_uri)
             )
             self.scene_prompt = scene or self.scene_prompt
-            score = background_similarity(frame_img, _uri_to_image(image))
+            score = background_similarity(_uri_to_image(frame_uri), _uri_to_image(image))
             if score >= BACKGROUND_MATCH_MIN:
                 anchor = shrink_data_uri(image)
                 self._last_anchor = anchor
                 return anchor
             best = max(best, score)
+            saved = _save_rejected_edit(frame_uri, image, attempt)
             print(
                 f"[runtime] engine first frame lost the room (match {score:.2f}), "
-                f"attempt {attempt}/{ANCHOR_ATTEMPTS}",
+                f"attempt {attempt}/{ANCHOR_ATTEMPTS}" + (f" — saved to {saved}" if saved else ""),
                 flush=True,
             )
             self._notify("Preparing your look… (retrying)")

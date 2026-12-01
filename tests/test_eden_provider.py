@@ -38,6 +38,14 @@ from swap_cli import credits  # noqa: E402
 from swap_cli.providers import eden, get_provider  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _rejected_edits_stay_in_the_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rejected first frames are saved to the temp folder; keep them out of the real one."""
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
 def _jpeg_uri(w: int = 1280, h: int = 720, noise: bool = True) -> str:
     rng = np.random.default_rng(1)
     arr = (
@@ -472,14 +480,8 @@ class _SceneSig:
 
 
 def _conn_with_frame(sig, room: Image.Image) -> eden.EdenConnection:
-    conn = eden.EdenConnection(
-        camera=None,
-        signaling=sig,
-        on_remote_stream=lambda t: None,
-        notify=lambda m: None,
-        quit_event=asyncio.Event(),
-    )
-    conn.tap.last, conn.tap.last_at = np.asarray(room), __import__("time").monotonic()
+    conn = _cam_conn(sig, _ScriptedCam([np.asarray(room)]))
+    conn._exposure_settled = True
     return conn
 
 
@@ -499,3 +501,108 @@ async def test_after_repeated_failures_the_customer_is_told_why(real_media: None
     with pytest.raises(RuntimeError, match="your room"):
         await conn._make_anchor("data:image/jpeg;base64,AA")
     assert sig.calls == eden.ANCHOR_ATTEMPTS
+
+
+# --- a webcam that has only just opened, and dark rooms ------------------------------
+
+
+def _darker(img: Image.Image, factor: float) -> Image.Image:
+    return Image.fromarray((np.asarray(img, np.float32) * factor).astype(np.uint8))
+
+
+def test_a_dark_camera_frame_still_matches_its_brighter_edit() -> None:
+    # Webcams start under-exposed; the edit comes back properly lit.
+    room = _with_person(_scene(1), "blue")
+    edit = _with_person(_scene(1), "red")
+    assert eden.background_similarity(_darker(room, 0.05), edit) > eden.BACKGROUND_MATCH_MIN
+
+
+def test_changed_clothes_at_the_frame_edges_are_not_a_new_room() -> None:
+    # Close-up laptop shot: the shoulders reach both sides at the bottom.
+    def closeup(colour: str) -> Image.Image:
+        img = _scene(1)
+        w, h = img.size
+        img.paste(Image.new("RGB", (w, int(h * 0.3)), colour), (0, int(h * 0.7)))
+        return img
+
+    assert (
+        eden.background_similarity(closeup("white"), closeup("black")) > eden.BACKGROUND_MATCH_MIN
+    )
+
+
+def test_a_plain_wall_with_different_clothes_is_the_same_room() -> None:
+    wall = Image.new("RGB", (640, 360), (200, 200, 195))
+    assert (
+        eden.background_similarity(_with_person(wall, "white"), _with_person(wall, "black"))
+        > eden.BACKGROUND_MATCH_MIN
+    )
+
+
+def test_a_room_turned_into_a_plain_backdrop_is_caught() -> None:
+    room = _with_person(_scene(1), "blue")
+    backdrop = _with_person(Image.new("RGB", (640, 360), (180, 180, 180)), "red")
+    assert eden.background_similarity(room, backdrop) < eden.BACKGROUND_MATCH_MIN
+    assert eden.background_similarity(_darker(room, 0.1), backdrop) < eden.BACKGROUND_MATCH_MIN
+
+
+class _ScriptedCam:
+    """A camera that plays back a list of frames, repeating the last one."""
+
+    kind = "video"
+
+    def __init__(self, frames: list[np.ndarray]) -> None:
+        self.frames = frames
+        self.reads = 0
+
+    async def recv(self) -> np.ndarray:
+        frame = self.frames[min(self.reads, len(self.frames) - 1)]
+        self.reads += 1
+        await asyncio.sleep(0)
+        return frame
+
+
+def _cam_conn(sig, cam: _ScriptedCam) -> eden.EdenConnection:
+    return eden.EdenConnection(
+        camera=cam,
+        signaling=sig,
+        on_remote_stream=lambda t: None,
+        notify=lambda m: None,
+        quit_event=asyncio.Event(),
+    )
+
+
+def _level(value: int) -> np.ndarray:
+    return np.full((72, 128, 3), value, np.uint8)
+
+
+async def test_the_first_frame_waits_for_the_camera_exposure_to_settle(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "EXPOSURE_MIN_S", 0.0)
+    warmup = [_level(v) for v in (0, 2, 5, 20, 60, 100)]
+    cam = _ScriptedCam([*warmup, _level(120)])
+    conn = _cam_conn(_SceneSig([]), cam)
+    frame = await conn._current_frame()
+    assert eden.frame_brightness(frame) == 120
+    assert cam.reads >= len(warmup) + eden.EXPOSURE_WINDOW
+
+
+async def test_a_camera_that_never_settles_is_used_after_the_time_limit(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "EXPOSURE_MIN_S", 0.0)
+    monkeypatch.setattr(eden, "EXPOSURE_MAX_S", 0.05)
+    flicker = [_level(v) for v in (0, 200) * 5000]
+    conn = _cam_conn(_SceneSig([]), _ScriptedCam(flicker))
+    assert await asyncio.wait_for(conn._current_frame(), timeout=5) is not None
+
+
+async def test_each_retry_takes_a_new_camera_frame(real_media: None) -> None:
+    room = _with_person(_scene(1), "blue")
+    cam = _ScriptedCam([_level(0), np.asarray(room)])  # a blank frame, then the room
+    sig = _SceneSig([_with_person(_scene(1), "red")] * 2)
+    conn = _cam_conn(sig, cam)
+    conn._exposure_settled = True  # a camera that was already running
+    anchor = await conn._make_anchor("data:image/jpeg;base64,AA")
+    assert sig.calls == 2 and cam.reads == 2
+    assert eden.background_similarity(room, eden._uri_to_image(anchor)) > eden.BACKGROUND_MATCH_MIN
