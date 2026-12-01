@@ -416,7 +416,7 @@ async def test_a_failed_reference_switch_is_not_committed_and_can_be_retried(
     sig = _Sig(first_frame_exc=RuntimeError("edit failed"))
     conn = _conn(sig)
     conn.tap.last, conn.tap.last_at = (
-        np.zeros((36, 64, 3), np.uint8),
+        np.full((36, 64, 3), 120, np.uint8),
         __import__("time").monotonic(),
     )
 
@@ -545,6 +545,47 @@ def test_a_room_turned_into_a_plain_backdrop_is_caught() -> None:
     assert eden.background_similarity(_darker(room, 0.1), backdrop) < eden.BACKGROUND_MATCH_MIN
 
 
+def _plain_wall_frame(
+    hair: int, level: float = 180, vignette: float = 0.1, gain: float = 1.0, seed: int = 0
+) -> Image.Image:
+    """A webcam frame in front of a plain painted wall: soft lamp gradient, lens
+    vignette and sensor noise, with the person's hair reaching into the top of
+    the frame — against a plain wall that is the only texture up there."""
+    rng = np.random.default_rng(seed)
+    h, w = 360, 640
+    yy, xx = np.mgrid[0:h, 0:w] / np.array([h, w])[:, None, None]
+    falloff = 1 - vignette * ((xx - 0.5) ** 2 + (yy - 0.5) ** 2) * 2
+    wall = level * (1 + 0.06 * (xx - 0.5)) * falloff
+    img = np.repeat(wall[..., None], 3, 2)
+    face = ((xx - 0.5) / 0.09) ** 2 + ((yy - 0.31) / 0.19) ** 2 < 1
+    hair_cap = (((xx - 0.5) / 0.1) ** 2 + ((yy - 0.29) / 0.2) ** 2 < 1) & ~(face & (yy > 0.24))
+    shirt = (yy > 0.62) & (np.abs(xx - 0.5) < 0.12 + (yy - 0.62) * 0.9)
+    img[face], img[hair_cap], img[shirt] = (190, 150, 125), hair, (40, 60, 120)
+    img = (img + rng.normal(0, 3, img.shape)) * gain
+    return Image.fromarray(np.clip(img, 0, 255).astype(np.uint8))
+
+
+def test_a_new_head_of_hair_against_a_plain_wall_is_the_same_room() -> None:
+    # Dark hair in front of a light wall; the edit gives the reference's blonde
+    # hair and lights the wall a little differently. Same room.
+    camera = _plain_wall_frame(hair=30)
+    edit = _plain_wall_frame(hair=200, vignette=0.25, gain=1.1, seed=1)
+    assert eden.background_similarity(camera, edit) > eden.BACKGROUND_MATCH_MIN
+
+
+def test_a_dim_plain_wall_with_a_new_head_of_hair_is_the_same_room() -> None:
+    camera = _plain_wall_frame(hair=30, level=25)
+    edit = _plain_wall_frame(hair=150, level=25, vignette=0.2, gain=1.3, seed=2)
+    assert eden.background_similarity(camera, edit) > eden.BACKGROUND_MATCH_MIN
+
+
+def test_a_plain_wall_that_comes_back_as_a_busy_room_is_caught() -> None:
+    camera = _plain_wall_frame(hair=30)
+    assert eden.background_similarity(camera, _with_person(_scene(2), "red")) < (
+        eden.BACKGROUND_MATCH_MIN
+    )
+
+
 class _ScriptedCam:
     """A camera that plays back a list of frames, repeating the last one."""
 
@@ -597,9 +638,51 @@ async def test_a_camera_that_never_settles_is_used_after_the_time_limit(
     assert await asyncio.wait_for(conn._current_frame(), timeout=5) is not None
 
 
+async def test_black_frames_while_the_camera_starts_are_not_used(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A black picture is perfectly steady; it must not count as "settled".
+    monkeypatch.setattr(eden, "EXPOSURE_MIN_S", 0.0)
+    cam = _ScriptedCam([*[_level(0)] * 20, _level(120)])
+    frame = await _cam_conn(_SceneSig([]), cam)._current_frame()
+    assert eden.frame_brightness(frame) == 120
+
+
+async def test_a_black_camera_is_reported_before_any_edit_is_paid_for(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "BLACK_CAMERA_S", 0.05)
+    sig = _SceneSig([])
+    conn = _cam_conn(sig, _ScriptedCam([_level(0)]))
+    with pytest.raises(RuntimeError, match="black"):
+        await asyncio.wait_for(conn._make_anchor("data:image/jpeg;base64,AA"), timeout=5)
+    assert sig.calls == 0
+
+
+async def test_a_camera_gone_black_mid_session_is_reported(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "BLACK_CAMERA_S", 0.05)
+    sig = _SceneSig([])
+    conn = _cam_conn(sig, _ScriptedCam([_level(0)]))
+    conn._exposure_settled = True
+    with pytest.raises(RuntimeError, match="black"):
+        await asyncio.wait_for(conn._make_anchor("data:image/jpeg;base64,AA"), timeout=5)
+    assert sig.calls == 0
+
+
+async def test_a_rejected_edit_logs_the_camera_brightness(
+    real_media: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    room = _scene(1)
+    sig = _SceneSig([_with_person(_scene(9), "red"), _with_person(room, "red")])
+    await _conn_with_frame(sig, room)._make_anchor("data:image/jpeg;base64,AA")
+    assert "camera brightness" in capsys.readouterr().out
+
+
 async def test_each_retry_takes_a_new_camera_frame(real_media: None) -> None:
     room = _with_person(_scene(1), "blue")
-    cam = _ScriptedCam([_level(0), np.asarray(room)])  # a blank frame, then the room
+    cam = _ScriptedCam([np.asarray(_scene(5)), np.asarray(room)])  # another view, then the room
     sig = _SceneSig([_with_person(_scene(1), "red")] * 2)
     conn = _cam_conn(sig, cam)
     conn._exposure_settled = True  # a camera that was already running

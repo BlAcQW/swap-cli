@@ -120,56 +120,78 @@ def frame_to_data_uri(frame: Any) -> str:
     return _jpeg_uri(_fit_width(Image.fromarray(arr), EDIT_FRAME_WIDTH), 88)
 
 
-# The first-frame edit must keep the customer's room. Measured 2026-12-01 on the
-# background strips of camera frame vs edit, over 33 same-room pairs (including
-# under-exposed frames, close-ups and plain walls) and 33 other-scene pairs:
-# same room scored 0.78 or more, another scene 0.09 or less.
-BACKGROUND_MATCH_MIN = 0.5
+# The first-frame edit must keep the customer's room. Measured 2026-12-01 over 66
+# same-room pairs (textured rooms, plain walls behind a new head of hair, dim and
+# under-exposed frames, close-ups) and 49 other-scene pairs: same room scored
+# 0.78 or more, another scene 0.41 or less. Known blind spot: a plain wall and a
+# portrait's plain studio backdrop look alike.
+BACKGROUND_MATCH_MIN = 0.6
 ANCHOR_ATTEMPTS = 3
-# A strip is "plain" when its texture is this small next to its brightness — a
-# ratio, so a dark (but textured) room isn't mistaken for a plain wall.
-_FLAT_RATIO = 0.05
-# Below this mean brightness a frame is under-exposed and its level says nothing.
-_DARK_LEVEL = 50.0
+# A background patch still matches when within this share of the wall's level.
+_PATCH_TOLERANCE = 0.1
+# How much the edit may stretch the background's contrast (re-exposure).
+_CONTRAST_RANGE = (0.5, 2.0)
+# A well-lit camera background (median at least this, out of 255) keeps roughly
+# its brightness in the edit; only dark frames get brightened a lot.
+_LIT_LEVEL = 80.0
+_BRIGHTNESS_RANGE = (0.5, 2.0)
 
 
-def background_similarity(frame: Any, anchor: Any) -> float:
-    """How alike two images' backgrounds are (1 = same), from where the person
-    isn't: the top, and the sides above shoulder height.
-
-    Exposure-proof: a webcam frame may be far darker than the edit made from it."""
+def _background(img: Any) -> Any:
+    """Grey levels where the person isn't: the top, and the sides above
+    shoulder height (the head may still reach into the top)."""
     import numpy as np
 
-    size = (96, 54)
-    a = np.asarray(frame.convert("L").resize(size), np.float32)
-    b = np.asarray(anchor.convert("L").resize(size), np.float32)
+    a = np.asarray(img.convert("L").resize((96, 54)), np.float32)
     h, w = a.shape
     side_w, side_h = int(w * 0.22), int(h * 0.7)
     mask = np.zeros_like(a, bool)
     mask[:side_h, :side_w] = True
     mask[:side_h, w - side_w :] = True
     mask[: int(h * 0.18), :] = True
-    sa, sb = a[mask], b[mask]
+    return a[mask]
 
-    def plain(s: Any) -> bool:
-        return bool(s.std() < _FLAT_RATIO * max(float(s.mean()), 16.0))
 
-    if plain(sa) and plain(sb):
-        # Plain walls have no texture to correlate; compare brightness, when
-        # the frame is exposed well enough for that to mean anything.
-        if sa.mean() < _DARK_LEVEL:
-            return 1.0
-        return float(max(0.0, 1.0 - abs(sa.mean() - sb.mean()) / 40.0))
-    if plain(sa) or plain(sb):
-        return 0.0  # a textured room can't turn into a plain backdrop, or back
-    # Correlation ignores brightness and contrast, so exposure doesn't matter.
-    sa = (sa - sa.mean()) / sa.std()
-    sb = (sb - sb.mean()) / sb.std()
-    return float((sa * sb).mean())
+def _correlation(sa: Any, sb: Any) -> float:
+    """Pearson correlation: ignores brightness and contrast, so a dark frame
+    matches its brighter edit. Needs texture; a plain wall scores ~0."""
+    x, y = sa - sa.mean(), sb - sb.mean()
+    norm = float(((x * x).sum() * (y * y).sum()) ** 0.5)
+    return float((x * y).sum() / norm) if norm > 1e-6 else 0.0
+
+
+def _patch_agreement(sa: Any, sb: Any) -> float:
+    """Share of background patches that still match once each image's own
+    brightness, and within limits its contrast, are factored out. Works on
+    plain walls; medians, so a changed head of hair can't drag the rest."""
+    import numpy as np
+
+    ma, mb = float(np.median(sa)), float(np.median(sb))
+    na, nb = (sa - ma) / max(ma, 16.0), (sb - mb) / max(mb, 16.0)
+    lo, hi = _CONTRAST_RANGE
+
+    def off(x: Any, y: Any) -> Any:
+        k = float((x * y).sum() / max(float((x * x).sum()), 1e-9))
+        return np.abs(y - min(max(k, lo), hi) * x)
+
+    return float((np.maximum(off(na, nb), off(nb, na)) < _PATCH_TOLERANCE).mean())
+
+
+def background_similarity(frame: Any, anchor: Any) -> float:
+    """How alike a camera frame's background and its edit's are (1 = same).
+    Exposure-proof: a webcam frame may be far darker than the edit made from it."""
+    import numpy as np
+
+    sa, sb = _background(frame), _background(anchor)
+    ma = float(np.median(sa))
+    lo, hi = _BRIGHTNESS_RANGE
+    if ma >= _LIT_LEVEL and not lo <= float(np.median(sb)) / ma <= hi:
+        return 0.0  # a well-lit room doesn't turn twice as dark or bright
+    return max(_correlation(sa, sb), _patch_agreement(sa, sb))
 
 
 def frame_brightness(frame: Any) -> float:
-    """Mean brightness (0-255) of a camera frame (av.VideoFrame or ndarray)."""
+    """Mean brightness (0-255) of a camera frame (av.VideoFrame, ndarray or image)."""
     import numpy as np
 
     arr = frame.to_ndarray(format="rgb24") if hasattr(frame, "to_ndarray") else frame
@@ -464,6 +486,15 @@ EXPOSURE_MIN_S = 1.0
 EXPOSURE_MAX_S = 4.0
 EXPOSURE_WINDOW = 6  # frames
 EXPOSURE_STEADY = 3.0  # brightness swing across the window, out of 255
+# A frame this dark (out of 255) carries no picture: privacy shutter, Windows
+# camera permission off, another app holding the camera, or still starting.
+BLACK_LEVEL = 5.0
+BLACK_CAMERA_S = 8.0
+BLACK_CAMERA_MESSAGE = (
+    "Your camera is sending a black picture. Open its privacy shutter, allow apps to "
+    "use the camera (Windows Settings > Privacy & security > Camera), close other apps "
+    "using it, or pick another camera."
+)
 # No output frame for this long while live → the stream died silently.
 STALL_S = 20.0
 WATCHDOG_EVERY_S = 5.0
@@ -521,32 +552,44 @@ class EdenConnection:
     async def _current_frame(self, newer_than: float = 0.0) -> Any:
         """A fresh camera frame, taken after `newer_than` (a monotonic time).
         Uses what the live stream last sent; reads the camera directly when
-        nothing is pulling (before connect, mid-reconnect)."""
+        nothing is pulling (before connect, mid-reconnect). Never a black one:
+        a camera that sends only black for BLACK_CAMERA_S raises."""
         tap = self.tap
         if (
             tap.last is not None
             and tap.last_at > newer_than
             and time.monotonic() - tap.last_at <= FRESH_FRAME_S
         ):
+            # The live stream is pulling frames; don't read the camera alongside it.
+            if frame_brightness(tap.last) < BLACK_LEVEL:
+                raise RuntimeError(BLACK_CAMERA_MESSAGE)
             return tap.last
-        if not self._exposure_settled:
-            frame = await self._settled_frame()
-            self._exposure_settled = True
-            return frame
-        return await tap.recv()
+        frame = await self._settled_frame(just_opened=not self._exposure_settled)
+        self._exposure_settled = True
+        return frame
 
-    async def _settled_frame(self) -> Any:
-        """A frame from a camera that has just opened, taken once auto-exposure
-        has settled: after EXPOSURE_MIN_S, when the brightness of the last few
-        frames holds steady — or at EXPOSURE_MAX_S regardless."""
+    async def _settled_frame(self, just_opened: bool = True) -> Any:
+        """The next frame that isn't black. For a camera that has just opened,
+        one taken once auto-exposure has settled: after EXPOSURE_MIN_S, when the
+        brightness of the last few frames holds steady — or at EXPOSURE_MAX_S
+        regardless. Black frames (shutter closed, camera still starting) never
+        count; BLACK_CAMERA_S of nothing else is an error."""
         from collections import deque
 
         start = time.monotonic()
         recent: deque[float] = deque(maxlen=EXPOSURE_WINDOW)
         while True:
             frame = await self.tap.recv()
-            recent.append(frame_brightness(frame))
+            level = frame_brightness(frame)
             elapsed = time.monotonic() - start
+            if level < BLACK_LEVEL:
+                recent.clear()
+                if elapsed >= BLACK_CAMERA_S:
+                    raise RuntimeError(BLACK_CAMERA_MESSAGE)
+                continue
+            if not just_opened:
+                return frame
+            recent.append(level)
             steady = len(recent) == EXPOSURE_WINDOW and max(recent) - min(recent) <= EXPOSURE_STEADY
             if elapsed >= EXPOSURE_MAX_S or (elapsed >= EXPOSURE_MIN_S and steady):
                 return frame
@@ -577,9 +620,11 @@ class EdenConnection:
                 return anchor
             best = max(best, score)
             saved = _save_rejected_edit(frame_uri, image, attempt)
+            level = frame_brightness(_uri_to_image(frame_uri))
             print(
-                f"[runtime] engine first frame lost the room (match {score:.2f}), "
-                f"attempt {attempt}/{ANCHOR_ATTEMPTS}" + (f" — saved to {saved}" if saved else ""),
+                f"[runtime] engine first frame lost the room (match {score:.2f}, "
+                f"camera brightness {level:.0f}), attempt {attempt}/{ANCHOR_ATTEMPTS}"
+                + (f" — saved to {saved}" if saved else ""),
                 flush=True,
             )
             self._notify("Preparing your look… (retrying)")
