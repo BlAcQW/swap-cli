@@ -1,0 +1,423 @@
+"""Eden Live engine: the parts that decide whether only the person changes.
+
+Eden re-renders the whole frame from a "reference first frame". The provider's
+job is to build that frame from the customer's OWN camera frame (so the room
+survives), keep it under Eden's size limit, configure the runner, and keep the
+stream alive across Eden's 10-minute cap. The network calls are faked here; a
+live run against fal is a separate manual check.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+# Same stub-eviction as test_providers.py: earlier test modules install bare
+# stand-ins for aiortc/av/cv2 so they run without the media stack. The lifecycle
+# tests below negotiate a real (offline) peer connection, so evict the stubs.
+for _name, _marker in (("aiortc", "RTCPeerConnection"), ("av", "VideoFrame"), ("cv2", "imencode")):
+    _stub = sys.modules.get(_name)
+    if _stub is not None and not hasattr(_stub, _marker):
+        for _m in [m for m in sys.modules if m == _name or m.startswith(_name + ".")]:
+            del sys.modules[_m]
+        sys.modules.pop("swap_cli.providers.eden", None)
+
+from swap_cli import credits  # noqa: E402
+from swap_cli.providers import eden, get_provider  # noqa: E402
+
+
+def _jpeg_uri(w: int = 1280, h: int = 720, noise: bool = True) -> str:
+    rng = np.random.default_rng(1)
+    arr = (
+        rng.integers(0, 255, (h, w, 3), dtype=np.uint8) if noise else np.zeros((h, w, 3), np.uint8)
+    )
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, "JPEG", quality=95)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _decode(uri: str) -> Image.Image:
+    assert uri.startswith("data:image/jpeg;base64,")
+    return Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
+
+
+# --- images -------------------------------------------------------------------
+
+
+def test_shrink_keeps_the_anchor_under_edens_limit() -> None:
+    big = _jpeg_uri()
+    assert len(big) > eden.MAX_ANCHOR_CHARS
+    small = eden.shrink_data_uri(big)
+    assert len(small) <= eden.MAX_ANCHOR_CHARS
+    img = _decode(small)
+    # Aspect ratio survives, so the anchor still lines up with the camera.
+    assert abs(img.width / img.height - 1280 / 720) < 0.02
+
+
+def test_shrink_leaves_a_small_image_alone() -> None:
+    tiny = _jpeg_uri(64, 36, noise=False)
+    assert eden.shrink_data_uri(tiny) == tiny
+
+
+def test_frame_to_data_uri_downscales_the_camera_frame() -> None:
+    arr = np.zeros((720, 1280, 3), dtype=np.uint8)
+    uri = eden.frame_to_data_uri(arr)
+    assert _decode(uri).size == (eden.EDIT_FRAME_WIDTH, round(720 * eden.EDIT_FRAME_WIDTH / 1280))
+
+
+def test_reference_from_a_local_file(tmp_path: Path) -> None:
+    p = tmp_path / "face.png"
+    Image.new("RGB", (2000, 1000), "red").save(p)
+    uri = eden.reference_to_data_uri(str(p))
+    img = _decode(uri)
+    assert max(img.size) == eden.REFERENCE_MAX_SIDE
+
+
+def test_reference_that_does_not_exist_fails_clearly() -> None:
+    with pytest.raises(RuntimeError, match="reference"):
+        eden.reference_to_data_uri("/no/such/face.jpg")
+
+
+# --- control messages -----------------------------------------------------------
+
+
+def test_configure_and_reset_carry_the_scene_and_anchor() -> None:
+    cfg = json.loads(eden.configure_message("scene", "data:image/jpeg;base64,AA"))
+    assert cfg == {"type": "configure", "prompt": "scene", "image_url": "data:image/jpeg;base64,AA"}
+    reset = json.loads(eden.reset_message("scene", "data:image/jpeg;base64,BB"))
+    assert reset == {"type": "reset", "prompt": "scene", "image_url": "data:image/jpeg;base64,BB"}
+    # No reference → let Eden anchor on the camera frame itself.
+    assert "image_url" not in json.loads(eden.configure_message("scene", None))
+
+
+def test_scene_prompt_keeps_the_room() -> None:
+    assert "room" in eden.SCENE_PROMPT.lower()
+    assert len(eden.SCENE_PROMPT) <= 2000
+    assert "only the person" in eden.FIRST_FRAME_PROMPT.lower()
+
+
+# --- managed signalling (our backend runs the fal calls) -------------------------
+
+
+async def test_managed_signalling_uses_the_eden_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_post(path: str, payload=None, timeout=None):
+        calls.append((path, payload or {}))
+        if path == "session/eden/first-frame":
+            return {"image": "data:image/jpeg;base64,QQ==", "scenePrompt": "server scene"}
+        return {"sdp": "v=0 answer", "type": "answer"}
+
+    monkeypatch.setattr(credits, "_post", fake_post)
+    sig = eden.ManagedSignaling(
+        session_id="s1", ice_servers=[{"urls": "stun:x"}], scene_prompt="open scene"
+    )
+    assert await sig.ice_servers() == [{"urls": "stun:x"}]
+    image, scene = await sig.first_frame(
+        "data:image/jpeg;base64,FR", "data:image/png;base64,RF", (640, 360)
+    )
+    assert (image, scene) == ("data:image/jpeg;base64,QQ==", "server scene")
+    assert await sig.answer("v=0 offer") == ("v=0 answer", "answer")
+    assert calls[0] == (
+        "session/eden/first-frame",
+        {
+            "sessionId": "s1",
+            "frame": "data:image/jpeg;base64,FR",
+            "reference": "data:image/png;base64,RF",
+            "width": 640,
+            "height": 360,
+        },
+    )
+    assert calls[1] == ("session/eden/connect", {"sessionId": "s1", "sdp": "v=0 offer"})
+
+
+async def test_managed_busy_engine_becomes_a_friendly_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def busy(path: str, payload=None, timeout=None):
+        raise credits.CreditsError("engine_busy")
+
+    monkeypatch.setattr(credits, "_post", busy)
+    sig = eden.ManagedSignaling(session_id="s1", ice_servers=[], scene_prompt="x")
+    with pytest.raises(RuntimeError, match="busy"):
+        await sig.answer("v=0")
+
+
+# --- direct signalling (BYOK: the user's own fal key) ----------------------------
+
+
+async def test_direct_signalling_talks_to_fal_with_the_users_key() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if req.url.path == "/ice":
+            return httpx.Response(
+                200, json={"ice_servers": [{"urls": "turn:t", "username": "u", "credential": "c"}]}
+            )
+        if req.url.path == "/session":
+            return httpx.Response(200, json={"sdp": "v=0 a", "type": "answer", "session_id": "w1"})
+        return httpx.Response(200, json={"images": [{"url": "data:image/jpeg;base64,RUQ="}]})
+
+    sig = eden.DirectSignaling("fal_sk_test", transport=httpx.MockTransport(handler))
+    assert await sig.ice_servers() == [{"urls": "turn:t", "username": "u", "credential": "c"}]
+    image, scene = await sig.first_frame(
+        "data:image/jpeg;base64,FR", "data:image/png;base64,RF", (640, 360)
+    )
+    assert image == "data:image/jpeg;base64,RUQ=" and scene == eden.SCENE_PROMPT
+    assert await sig.answer("v=0 o") == ("v=0 a", "answer")
+
+    assert all(r.headers["Authorization"] == "Key fal_sk_test" for r in seen)
+    edit = json.loads(seen[1].content)
+    assert seen[1].url == httpx.URL(f"https://fal.run/{eden.EDIT_ENDPOINT}")
+    assert edit["image_urls"] == ["data:image/jpeg;base64,FR", "data:image/png;base64,RF"]
+    assert edit["prompt"] == eden.FIRST_FRAME_PROMPT
+    assert edit["image_size"] == {"width": 640, "height": 360}
+    assert json.loads(seen[2].content) == {"app_id": eden.EDEN_APP, "sdp": "v=0 o", "type": "offer"}
+
+
+async def test_direct_ice_falls_back_to_stun() -> None:
+    sig = eden.DirectSignaling(
+        "k", transport=httpx.MockTransport(lambda r: httpx.Response(500, json={}))
+    )
+    assert await sig.ice_servers() == [{"urls": "stun:stun.l.google.com:19302"}]
+
+
+# --- the output track survives Eden's 10-minute reconnects ----------------------
+
+
+class _Src:
+    def __init__(self, frames: list[str]) -> None:
+        self.frames = list(frames)
+
+    async def recv(self) -> str:
+        if not self.frames:
+            raise eden._media_stream_error()
+        return self.frames.pop(0)
+
+
+async def test_switchable_track_carries_on_across_a_new_stream() -> None:
+    out = eden.SwitchableTrack()
+    out.set_source(_Src(["a1", "a2"]))
+    assert [await out.recv(), await out.recv()] == ["a1", "a2"]
+
+    # The first stream is exhausted; recv waits instead of ending the display.
+    pending = asyncio.ensure_future(out.recv())
+    await asyncio.sleep(0.01)
+    assert not pending.done()
+    out.set_source(_Src(["b1"]))
+    assert await asyncio.wait_for(pending, 1) == "b1"
+
+    out.stop()
+    with pytest.raises(eden._media_stream_error()):
+        await out.recv()
+
+
+# --- wiring ----------------------------------------------------------------------
+
+
+def test_registry_knows_eden() -> None:
+    assert get_provider("eden").name == "eden"
+
+
+async def test_byok_without_a_fal_key_is_refused_before_connecting() -> None:
+    class Opts:
+        fal_api_key = ""
+        managed_session_id = ""
+        reference = ""
+
+    with pytest.raises(RuntimeError, match="fal API key"):
+        await get_provider("eden").connect(
+            camera=None,
+            opts=Opts(),
+            on_remote_stream=lambda t: None,
+            notify=lambda m: None,
+            quit_event=asyncio.Event(),
+        )
+
+
+async def test_session_open_asks_for_eden_and_reads_its_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: dict = {}
+
+    async def fake_post(path: str, payload=None, timeout=None):
+        sent.update({"path": path, **(payload or {})})
+        return {
+            "sessionId": "s9",
+            "engine": "eden",
+            "app": "vast/eden-live-14b-video",
+            "iceServers": [{"urls": "turn:t"}],
+            "scenePrompt": "keep the room",
+            "tokensPerSec": 1,
+            "balance": 300,
+            "maxSeconds": 3600,
+            "heartbeatInterval": 10,
+        }
+
+    monkeypatch.setattr(credits, "_post", fake_post)
+    m = await credits.session_open()
+    assert sent == {"path": "session/open", "engine": "eden"}
+    assert (m.engine, m.ice_servers, m.scene_prompt) == (
+        "eden",
+        ({"urls": "turn:t"},),
+        "keep the room",
+    )
+    assert m.tokens_per_sec == 1  # pricing unchanged
+
+
+async def test_an_old_backend_reply_still_means_fal(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def old_post(path: str, payload=None, timeout=None):
+        return {"sessionId": "s1", "token": "jwt", "app": "decart/lucy-2-5/realtime"}
+
+    monkeypatch.setattr(credits, "_post", old_post)
+    m = await credits.session_open()
+    assert m.engine == "fal" and m.token == "jwt"
+
+
+def test_no_watermark_removal_on_eden() -> None:
+    from swap_cli.runtime import RunOptions, _build_watermark_remover
+
+    opts = RunOptions(
+        reference="", prompt="", decart_api_key="", provider="eden", remove_watermark=True
+    )
+    assert _build_watermark_remover(opts) is None
+
+
+async def test_direct_falls_back_to_5b_when_14b_is_full() -> None:
+    apps: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        app = json.loads(req.content)["app_id"]
+        apps.append(app)
+        if app == eden.EDEN_APP:
+            return httpx.Response(504, json={"detail": "Downstream service unavailable"})
+        return httpx.Response(200, json={"sdp": "v=0 5b", "type": "answer", "session_id": "w"})
+
+    sig = eden.DirectSignaling("k", transport=httpx.MockTransport(handler))
+    assert await sig.answer("v=0 o") == ("v=0 5b", "answer")
+    assert apps == [eden.EDEN_APP, eden.EDEN_FALLBACK_APP]
+
+
+async def test_direct_reports_busy_when_both_models_are_full() -> None:
+    sig = eden.DirectSignaling(
+        "k", transport=httpx.MockTransport(lambda r: httpx.Response(503, json={}))
+    )
+    with pytest.raises(RuntimeError, match="busy"):
+        await sig.answer("v=0 o")
+
+
+# --- lifecycle: nothing paid is left running, identity changes aren't lost --------
+
+
+@pytest.fixture
+def real_media(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test modules collected after this one install bare aiortc/av stand-ins;
+    hide them for this test (monkeypatch restores them afterwards) so the real
+    media stack is imported."""
+    for name, marker in (("aiortc", "RTCPeerConnection"), ("av", "VideoFrame")):
+        stub = sys.modules.get(name)
+        if stub is not None and not hasattr(stub, marker):
+            for mod in [m for m in sys.modules if m == name or m.startswith(name + ".")]:
+                monkeypatch.delitem(sys.modules, mod)
+    pytest.importorskip("aiortc")
+
+
+class _Cam:
+    """Minimal camera track for negotiation tests (frames are never needed)."""
+
+    kind = "video"
+
+    def __init__(self) -> None:
+        from aiortc import VideoStreamTrack
+
+        self._track = VideoStreamTrack()
+
+    async def recv(self):
+        return await self._track.recv()
+
+
+class _Sig:
+    def __init__(self, *, answer_exc=None, answer_delay=0.0, first_frame_exc=None) -> None:
+        self.answer_exc = answer_exc
+        self.answer_delay = answer_delay
+        self.first_frame_exc = first_frame_exc
+        self.first_frame_calls = 0
+
+    async def ice_servers(self):
+        return []
+
+    async def first_frame(self, frame_uri: str, reference_uri: str, size=None):
+        self.first_frame_calls += 1
+        if self.first_frame_exc:
+            raise self.first_frame_exc
+        return _jpeg_uri(64, 36, noise=False), "scene"
+
+    async def answer(self, sdp: str):
+        await asyncio.sleep(self.answer_delay)
+        if self.answer_exc:
+            raise self.answer_exc
+        return "v=0", "answer"
+
+
+def _conn(sig: _Sig) -> eden.EdenConnection:
+    return eden.EdenConnection(
+        camera=_Cam(),
+        signaling=sig,
+        on_remote_stream=lambda t: None,
+        notify=lambda m: None,
+        quit_event=asyncio.Event(),
+    )
+
+
+async def test_a_failed_negotiation_closes_the_peer_connection(real_media: None) -> None:
+    conn = _conn(_Sig(answer_exc=RuntimeError("engine busy")))
+    with pytest.raises(RuntimeError, match="busy"):
+        await conn._open_stream(None)
+    assert conn._pcs == set()
+    assert conn.pc is None
+
+
+async def test_stopping_mid_negotiation_leaves_nothing_open(real_media: None) -> None:
+    conn = _conn(_Sig(answer_delay=5.0))
+    opening = asyncio.ensure_future(conn._open_stream(None))
+    await asyncio.sleep(0.3)
+    assert len(conn._pcs) == 1
+    opening.cancel()
+    await conn.cleanup()
+    with pytest.raises(asyncio.CancelledError):
+        await opening
+    assert conn._pcs == set()
+
+
+async def test_a_failed_reference_switch_is_not_committed_and_can_be_retried(
+    tmp_path: Path, real_media: None
+) -> None:
+    ref = tmp_path / "new.png"
+    Image.new("RGB", (64, 64), "blue").save(ref)
+    sig = _Sig(first_frame_exc=RuntimeError("edit failed"))
+    conn = _conn(sig)
+    conn.tap.last, conn.tap.last_at = (
+        np.zeros((36, 64, 3), np.uint8),
+        __import__("time").monotonic(),
+    )
+
+    with pytest.raises(RuntimeError, match="edit failed"):
+        await conn.set_identity(str(ref))
+    assert conn.reference is None  # not committed
+
+    with pytest.raises(RuntimeError):
+        await conn.set_identity(str(ref))  # same reference: retried, not skipped
+    assert sig.first_frame_calls == 2

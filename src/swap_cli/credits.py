@@ -68,6 +68,12 @@ class ManagedSession:
     balance: int
     max_seconds: int
     heartbeat_interval: int
+    # Which engine the backend gave us. "eden" sessions signal through the
+    # backend (it holds the only key the engine accepts); an older backend that
+    # doesn't know Eden replies with a fal token instead, so "fal" is the default.
+    engine: str = "fal"
+    ice_servers: tuple[dict[str, Any], ...] = ()
+    scene_prompt: str = ""
 
 
 def format_duration(seconds: int) -> str:
@@ -87,12 +93,17 @@ def _auth() -> dict[str, str]:
     return {"licenseKey": cfg.license_key, "machineId": config.machine_id()}
 
 
-async def _post(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """POST to a CLI endpoint and unwrap the `{success, data}` envelope."""
+async def _post(
+    path: str, payload: dict[str, Any] | None = None, timeout: float | None = None
+) -> dict[str, Any]:
+    """POST to a CLI endpoint and unwrap the `{success, data}` envelope.
+
+    `timeout` overrides the default for the slow Eden signalling calls, which
+    may wait while a runner boots."""
     body = {**_auth(), **(payload or {})}
     url = f"{BACKEND_URL}/api/cli/{path}"
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_S) as client:
+        async with httpx.AsyncClient(timeout=timeout or TIMEOUT_S) as client:
             response = await client.post(url, json=body)
     except httpx.RequestError as err:
         raise CreditsError(
@@ -161,7 +172,8 @@ async def session_open() -> ManagedSession:
     Nothing is charged here — billing starts on the first tick, which the client
     sends once frames are actually flowing.
     """
-    data = await _post("session/open")
+    data = await _post("session/open", {"engine": "eden"})
+    ice = data.get("iceServers")
     return ManagedSession(
         session_id=str(data.get("sessionId", "")),
         token=str(data.get("token", "")),
@@ -170,6 +182,9 @@ async def session_open() -> ManagedSession:
         balance=int(data.get("balance", 0)),
         max_seconds=int(data.get("maxSeconds", 0)),
         heartbeat_interval=int(data.get("heartbeatInterval", 10) or 10),
+        engine=str(data.get("engine") or "fal"),
+        ice_servers=tuple(s for s in ice if isinstance(s, dict)) if isinstance(ice, list) else (),
+        scene_prompt=str(data.get("scenePrompt") or ""),
     )
 
 

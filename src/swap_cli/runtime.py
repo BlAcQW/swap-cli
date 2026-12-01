@@ -111,6 +111,11 @@ class RunOptions:
     # looking for a local API key.
     managed_token: str = ""
     managed_app: str = ""
+    # Managed Eden sessions: no token — the backend runs the engine handshake for
+    # this metered session (only it holds the key the engine accepts).
+    managed_session_id: str = ""
+    managed_ice_servers: tuple[dict[str, Any], ...] = ()
+    managed_scene_prompt: str = ""
 
 
 async def _require_valid_license(notify: Callable[[str], None]) -> None:
@@ -254,7 +259,19 @@ async def run_session(opts: RunOptions) -> None:
             managed = await credits.session_open()
         except credits.CreditsError as err:
             raise RuntimeError(str(err)) from err
-        opts = replace(opts, managed_token=managed.token, managed_app=managed.app)
+        if managed.engine == "eden":
+            # The backend chose Eden for this prepaid session; switch engine to
+            # match. An older backend replies with a fal token and keeps fal.
+            opts = replace(
+                opts,
+                provider="eden",
+                managed_session_id=managed.session_id,
+                managed_ice_servers=managed.ice_servers,
+                managed_scene_prompt=managed.scene_prompt,
+            )
+            provider = get_provider("eden")
+        else:
+            opts = replace(opts, managed_token=managed.token, managed_app=managed.app)
         print(
             f"[runtime] managed session {managed.session_id} · "
             f"{credits.format_duration(managed.balance // max(1, int(managed.tokens_per_sec)))} "
@@ -454,12 +471,12 @@ def _build_watermark_remover(opts: RunOptions) -> Any:
     this module (consistent with the lazy decart/aiortc imports above).
     Never raises — a misconfigured remover degrades to no removal.
     """
-    # fal streams no badge, so there is nothing to remove — and the remover's
-    # near-white search could only ever paint over real pixels (collars, skin
-    # highlights). Every prepaid session runs on fal.
-    if (opts.provider or "").strip().lower() == "fal":
+    # fal and Eden stream no badge, so there is nothing to remove — and the
+    # remover's near-white search could only ever paint over real pixels
+    # (collars, skin highlights). Every prepaid session runs on one of them.
+    if (opts.provider or "").strip().lower() in ("fal", "eden"):
         if opts.remove_watermark:
-            print("[runtime] watermark removal skipped — fal streams no badge", flush=True)
+            print("[runtime] watermark removal skipped — engine streams no badge", flush=True)
         return None
     if not opts.remove_watermark and opts.watermark_enabled is None:
         return None

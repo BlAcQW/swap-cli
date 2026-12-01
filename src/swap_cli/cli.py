@@ -1246,7 +1246,7 @@ def _provider_key_for(cfg: config.Config) -> str | None:
     Having a key for the other backend doesn't help at "Live" — the session uses
     whichever provider is configured — so doctor checks this specifically.
     """
-    if (cfg.provider or "decart").strip().lower() == "fal":
+    if (cfg.provider or "decart").strip().lower() in ("fal", "eden"):
         return cfg.fal_api_key
     return cfg.decart_api_key
 
