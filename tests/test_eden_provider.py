@@ -296,22 +296,20 @@ def test_no_watermark_removal_on_eden() -> None:
     assert _build_watermark_remover(opts) is None
 
 
-async def test_direct_falls_back_to_5b_when_14b_is_full() -> None:
+async def test_direct_uses_only_14b_and_reports_busy_when_full() -> None:
     apps: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
-        app = json.loads(req.content)["app_id"]
-        apps.append(app)
-        if app == eden.EDEN_APP:
-            return httpx.Response(504, json={"detail": "Downstream service unavailable"})
-        return httpx.Response(200, json={"sdp": "v=0 5b", "type": "answer", "session_id": "w"})
+        apps.append(json.loads(req.content)["app_id"])
+        return httpx.Response(504, json={"detail": "Downstream service unavailable"})
 
     sig = eden.DirectSignaling("k", transport=httpx.MockTransport(handler))
-    assert await sig.answer("v=0 o") == ("v=0 5b", "answer")
-    assert apps == [eden.EDEN_APP, eden.EDEN_FALLBACK_APP]
+    with pytest.raises(RuntimeError, match="busy"):
+        await sig.answer("v=0 o")
+    assert apps == [eden.EDEN_APP]  # no other model is ever tried
 
 
-async def test_direct_reports_busy_when_both_models_are_full() -> None:
+async def test_direct_reports_busy_on_503() -> None:
     sig = eden.DirectSignaling(
         "k", transport=httpx.MockTransport(lambda r: httpx.Response(503, json={}))
     )
@@ -421,3 +419,83 @@ async def test_a_failed_reference_switch_is_not_committed_and_can_be_retried(
     with pytest.raises(RuntimeError):
         await conn.set_identity(str(ref))  # same reference: retried, not skipped
     assert sig.first_frame_calls == 2
+
+
+# --- the room must survive the first-frame edit ------------------------------------
+
+
+def _scene(seed: int, w: int = 640, h: int = 360) -> Image.Image:
+    """A textured synthetic 'room' (different seeds = different rooms)."""
+    rng = np.random.default_rng(seed)
+    small = rng.integers(0, 255, (h // 20, w // 20, 3), dtype=np.uint8)
+    return Image.fromarray(small).resize((w, h), Image.BILINEAR)
+
+
+def _with_person(room: Image.Image, colour: str) -> Image.Image:
+    img = room.copy()
+    w, h = img.size
+    img.paste(Image.new("RGB", (w // 3, int(h * 0.8)), colour), (w // 3, int(h * 0.2)))
+    return img
+
+
+def test_background_score_is_high_for_the_same_room_and_low_for_another() -> None:
+    room = _scene(1)
+    same_room_new_person = _with_person(room, "green")
+    other_scene = _with_person(_scene(2), "green")
+    assert eden.background_similarity(room, same_room_new_person) > eden.BACKGROUND_MATCH_MIN
+    assert eden.background_similarity(room, other_scene) < eden.BACKGROUND_MATCH_MIN
+
+
+def test_background_score_handles_a_plain_wall() -> None:
+    wall = Image.new("RGB", (640, 360), (200, 200, 195))
+    assert eden.background_similarity(wall, _with_person(wall, "red")) > eden.BACKGROUND_MATCH_MIN
+    dark = Image.new("RGB", (640, 360), (30, 30, 35))
+    assert eden.background_similarity(wall, dark) < eden.BACKGROUND_MATCH_MIN
+
+
+class _SceneSig:
+    """first_frame returns a queue of images (as data URIs)."""
+
+    def __init__(self, results: list[Image.Image]) -> None:
+        self.results = list(results)
+        self.calls = 0
+
+    async def ice_servers(self):
+        return []
+
+    async def first_frame(self, frame_uri, reference_uri, size=None):
+        self.calls += 1
+        return eden._jpeg_uri(self.results.pop(0)), "scene"
+
+    async def answer(self, sdp):
+        return "v=0", "answer"
+
+
+def _conn_with_frame(sig, room: Image.Image) -> eden.EdenConnection:
+    conn = eden.EdenConnection(
+        camera=None,
+        signaling=sig,
+        on_remote_stream=lambda t: None,
+        notify=lambda m: None,
+        quit_event=asyncio.Event(),
+    )
+    conn.tap.last, conn.tap.last_at = np.asarray(room), __import__("time").monotonic()
+    return conn
+
+
+async def test_an_edit_that_loses_the_room_is_retried(real_media: None) -> None:
+    room = _scene(1)
+    sig = _SceneSig([_with_person(_scene(9), "red"), _with_person(room, "red")])
+    conn = _conn_with_frame(sig, room)
+    anchor = await conn._make_anchor("data:image/jpeg;base64,AA")
+    assert sig.calls == 2
+    assert eden.background_similarity(room, eden._uri_to_image(anchor)) > eden.BACKGROUND_MATCH_MIN
+
+
+async def test_after_repeated_failures_the_customer_is_told_why(real_media: None) -> None:
+    room = _scene(1)
+    sig = _SceneSig([_with_person(_scene(s), "red") for s in (7, 8, 9)])
+    conn = _conn_with_frame(sig, room)
+    with pytest.raises(RuntimeError, match="your room"):
+        await conn._make_anchor("data:image/jpeg;base64,AA")
+    assert sig.calls == eden.ANCHOR_ATTEMPTS

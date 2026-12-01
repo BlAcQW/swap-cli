@@ -35,10 +35,7 @@ from .base import FrameSpec
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-EDEN_APP = "vast/eden-live-14b-video"
-# Only when 14B has no free runner (it serves few sessions at once); the backend
-# makes the same choice for prepaid sessions.
-EDEN_FALLBACK_APP = "vast/eden-live-5b-video"
+EDEN_APP = "vast/eden-live-14b-video"  # the only model used, by choice
 BUSY_STATUSES = frozenset({429, 503, 504})
 EDIT_ENDPOINT = "fal-ai/flux-2/klein/9b/edit"
 WMA_URL = "https://wma.fal.run"
@@ -121,6 +118,36 @@ def frame_to_data_uri(frame: Any) -> str:
 
     arr = frame.to_ndarray(format="rgb24") if hasattr(frame, "to_ndarray") else frame
     return _jpeg_uri(_fit_width(Image.fromarray(arr), EDIT_FRAME_WIDTH), 88)
+
+
+# The first-frame edit must keep the customer's room. Measured 2026-12-01 on the
+# border strips (left, right, top) of camera frame vs edit: same room scored
+# 0.91-0.97, a different scene 0.28 or less.
+BACKGROUND_MATCH_MIN = 0.6
+ANCHOR_ATTEMPTS = 3
+_FLAT_STD = 6.0
+
+
+def background_similarity(frame: Any, anchor: Any) -> float:
+    """How alike two images' backgrounds are (1 = same), from the strips where
+    the person isn't: the left and right sides and the top."""
+    import numpy as np
+
+    size = (96, 54)
+    a = np.asarray(frame.convert("L").resize(size), np.float32)
+    b = np.asarray(anchor.convert("L").resize(size), np.float32)
+    h, w = a.shape
+    mask = np.zeros_like(a, bool)
+    mask[:, : int(w * 0.22)] = True
+    mask[:, w - int(w * 0.22) :] = True
+    mask[: int(h * 0.18), :] = True
+    sa, sb = a[mask], b[mask]
+    if sa.std() < _FLAT_STD or sb.std() < _FLAT_STD:
+        # A plain wall has no texture to correlate; compare brightness instead.
+        return float(max(0.0, 1.0 - abs(sa.mean() - sb.mean()) / 40.0))
+    sa = (sa - sa.mean()) / sa.std()
+    sb = (sb - sb.mean()) / sb.std()
+    return float((sa * sb).mean())
 
 
 def data_uri_size(uri: str) -> tuple[int, int]:
@@ -291,26 +318,22 @@ class DirectSignaling:
         return url, SCENE_PROMPT
 
     async def answer(self, sdp: str) -> tuple[str, str]:
-        """Try 14B, and 5B only if 14B has no capacity."""
+        """Eden 14B only. A full engine (or no answer in time) means busy."""
         import httpx
 
-        for app in (EDEN_APP, EDEN_FALLBACK_APP):
-            try:
-                async with self._client(25.0) as client:
-                    r = await client.post(
-                        f"{WMA_URL}/session", json={"app_id": app, "sdp": sdp, "type": "offer"}
-                    )
-            except httpx.TimeoutException:
-                continue
-            if r.status_code in BUSY_STATUSES:
-                continue
-            if r.status_code != 200:
-                raise RuntimeError(
-                    f"Engine refused the session (HTTP {r.status_code}): {r.text[:160]}"
+        try:
+            async with self._client(50.0) as client:
+                r = await client.post(
+                    f"{WMA_URL}/session", json={"app_id": EDEN_APP, "sdp": sdp, "type": "offer"}
                 )
-            body = r.json()
-            return str(body.get("sdp", "")), str(body.get("type") or "answer")
-        raise RuntimeError(_BUSY_MESSAGE)
+        except httpx.TimeoutException as err:
+            raise RuntimeError(_BUSY_MESSAGE) from err
+        if r.status_code in BUSY_STATUSES:
+            raise RuntimeError(_BUSY_MESSAGE)
+        if r.status_code != 200:
+            raise RuntimeError(f"Engine refused the session (HTTP {r.status_code}): {r.text[:160]}")
+        body = r.json()
+        return str(body.get("sdp", "")), str(body.get("type") or "answer")
 
 
 # --- tracks ----------------------------------------------------------------------
@@ -422,6 +445,9 @@ class EdenConnection:
         self.reference: str | None = None
         self._reference_uri: str | None = None
         self.scene_prompt = SCENE_PROMPT
+        # The last first frame that kept the room — reused on a reconnect if a
+        # new edit can't be made (the room hasn't changed in 10 minutes).
+        self._last_anchor: str | None = None
         self._got_track = asyncio.Event()
         self._closing = False
         self._reconnecting = False
@@ -452,16 +478,39 @@ class EdenConnection:
         return await tap.recv()
 
     async def _make_anchor(self, reference_uri: str | None) -> str | None:
-        """The camera frame with only the person replaced, sized for Eden."""
+        """The camera frame with only the person replaced, sized for Eden.
+
+        The edit occasionally returns the reference photo's own scene instead of
+        the customer's room; Eden would then animate that photo (frozen, wrong
+        background). Such results are detected and the edit retried."""
         if not reference_uri:
             return None
         self._notify("Preparing your look…")
         frame_uri = frame_to_data_uri(await self._current_frame())
-        image, scene = await self._signaling.first_frame(
-            frame_uri, reference_uri, data_uri_size(frame_uri)
+        frame_img = _uri_to_image(frame_uri)
+        best = 0.0
+        for attempt in range(1, ANCHOR_ATTEMPTS + 1):
+            image, scene = await self._signaling.first_frame(
+                frame_uri, reference_uri, data_uri_size(frame_uri)
+            )
+            self.scene_prompt = scene or self.scene_prompt
+            score = background_similarity(frame_img, _uri_to_image(image))
+            if score >= BACKGROUND_MATCH_MIN:
+                anchor = shrink_data_uri(image)
+                self._last_anchor = anchor
+                return anchor
+            best = max(best, score)
+            print(
+                f"[runtime] engine first frame lost the room (match {score:.2f}), "
+                f"attempt {attempt}/{ANCHOR_ATTEMPTS}",
+                flush=True,
+            )
+            self._notify("Preparing your look… (retrying)")
+        raise RuntimeError(
+            "Couldn't place this person into your room. Try a clear, front-facing "
+            "photo of a face on a plain background."
+            f" (best match {best:.2f})"
         )
-        self.scene_prompt = scene or self.scene_prompt
-        return shrink_data_uri(image)
 
     async def start(self, reference: str | None) -> None:
         reference_uri = reference_to_data_uri(reference) if reference else None
@@ -577,7 +626,15 @@ class EdenConnection:
                         self._notify("Refreshing the engine…")
                         # Build the anchor while the old stream still pulls
                         # fresh camera frames, then replace the stream.
-                        anchor = await self._make_anchor(self._reference_uri)
+                        try:
+                            anchor = await self._make_anchor(self._reference_uri)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as err:
+                            if self._last_anchor is None:
+                                raise
+                            print(f"[runtime] reusing the last first frame ({err})", flush=True)
+                            anchor = self._last_anchor
                         if self.pc is not None:
                             old, self.pc, self.channel = self.pc, None, None
                             await self._close_pc(old)
