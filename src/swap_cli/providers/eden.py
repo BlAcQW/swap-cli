@@ -76,6 +76,20 @@ SCENE_PROMPT = (
 )
 
 _BUSY_MESSAGE = "The video engine is busy right now — please try again in a minute."
+# fal's content checker looks at the inputs: our fixed prompt, the customer's
+# photo and their camera frame. A photo that worked before and fails now means
+# the camera frame, so the customer is pointed there first.
+FLAGGED_MESSAGE = (
+    "The safety filter blocked the picture from your camera. Check what your camera "
+    "shows (clothing, anything behind you) and press Live again. If it keeps "
+    "happening, try a different photo."
+)
+# Pause before retrying a flagged frame, so the next one isn't the same picture.
+FLAG_RETRY_S = 2.0
+
+
+class ContentFlaggedError(RuntimeError):
+    """The content checker refused the first-frame edit's inputs."""
 
 
 # --- images ---------------------------------------------------------------------
@@ -309,6 +323,8 @@ class ManagedSignaling:
                 path, {"sessionId": self.session_id, **payload}, timeout=timeout
             )
         except credits.CreditsError as err:
+            if err.code == "content_flagged":
+                raise ContentFlaggedError(FLAGGED_MESSAGE) from err
             raise RuntimeError(_MANAGED_ERRORS.get(err.code, f"Engine error: {err.code}")) from err
 
     async def ice_servers(self) -> list[dict[str, Any]]:
@@ -373,6 +389,8 @@ class DirectSignaling:
             body["image_size"] = {"width": size[0], "height": size[1]}
         async with self._client(60.0) as client:
             r = await client.post(f"{FAL_RUN_URL}/{EDIT_ENDPOINT}", json=body)
+        if r.status_code == 422 and "content_policy_violation" in r.text:
+            raise ContentFlaggedError(FLAGGED_MESSAGE)
         if r.status_code != 200:
             raise RuntimeError(f"First-frame edit failed (HTTP {r.status_code}): {r.text[:160]}")
         images = r.json().get("images") or [{}]
@@ -605,13 +623,27 @@ class EdenConnection:
         self._notify("Preparing your look…")
         best = 0.0
         taken_at = 0.0
+        flagged = 0
         for attempt in range(1, ANCHOR_ATTEMPTS + 1):
             # A new frame each time: the last one may have been the problem.
             frame_uri = frame_to_data_uri(await self._current_frame(newer_than=taken_at))
             taken_at = self.tap.last_at
-            image, scene = await self._signaling.first_frame(
-                frame_uri, reference_uri, data_uri_size(frame_uri)
-            )
+            try:
+                image, scene = await self._signaling.first_frame(
+                    frame_uri, reference_uri, data_uri_size(frame_uri)
+                )
+            except ContentFlaggedError:
+                # Often borderline: the same photo passes with another frame.
+                flagged += 1
+                print(
+                    "[runtime] the safety filter flagged this camera picture, "
+                    f"attempt {attempt}/{ANCHOR_ATTEMPTS}",
+                    flush=True,
+                )
+                if attempt < ANCHOR_ATTEMPTS:
+                    self._notify("Preparing your look… (retrying)")
+                    await asyncio.sleep(FLAG_RETRY_S)
+                continue
             self.scene_prompt = scene or self.scene_prompt
             score = background_similarity(_uri_to_image(frame_uri), _uri_to_image(image))
             if score >= BACKGROUND_MATCH_MIN:
@@ -628,6 +660,8 @@ class EdenConnection:
                 flush=True,
             )
             self._notify("Preparing your look… (retrying)")
+        if flagged == ANCHOR_ATTEMPTS:
+            raise RuntimeError(FLAGGED_MESSAGE)
         raise RuntimeError(
             "Couldn't place this person into your room. Try a clear, front-facing "
             "photo of a face on a plain background."

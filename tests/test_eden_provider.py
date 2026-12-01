@@ -503,6 +503,70 @@ async def test_after_repeated_failures_the_customer_is_told_why(real_media: None
     assert sig.calls == eden.ANCHOR_ATTEMPTS
 
 
+# --- fal's content checker ---------------------------------------------------------
+
+
+async def test_managed_content_flag_is_its_own_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def flagged(path: str, payload=None, timeout=None):
+        raise credits.CreditsError("content_flagged")
+
+    monkeypatch.setattr(credits, "_post", flagged)
+    sig = eden.ManagedSignaling(session_id="s1", ice_servers=[], scene_prompt="x")
+    with pytest.raises(eden.ContentFlaggedError):
+        await sig.first_frame("data:image/jpeg;base64,FR", "data:image/png;base64,RF")
+
+
+async def test_direct_content_flag_is_its_own_error() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        detail = [{"loc": ["body", "prompt"], "msg": "flagged", "type": "content_policy_violation"}]
+        return httpx.Response(422, json={"detail": detail})
+
+    sig = eden.DirectSignaling("fal_sk_test", transport=httpx.MockTransport(handler))
+    with pytest.raises(eden.ContentFlaggedError):
+        await sig.first_frame("data:image/jpeg;base64,FR", "data:image/png;base64,RF")
+
+
+class _FlaggingSig(_SceneSig):
+    """first_frame is refused by the content checker `flags` times, then succeeds."""
+
+    def __init__(self, flags: int, results: list[Image.Image]) -> None:
+        super().__init__(results)
+        self.flags = flags
+
+    async def first_frame(self, frame_uri, reference_uri, size=None):
+        if self.flags > 0:
+            self.flags -= 1
+            self.calls += 1
+            raise eden.ContentFlaggedError("flagged")
+        return await super().first_frame(frame_uri, reference_uri, size)
+
+
+async def test_a_flagged_camera_picture_is_retried_with_a_new_frame(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "FLAG_RETRY_S", 0.0)
+    room = _with_person(_scene(1), "blue")
+    cam = _ScriptedCam([np.asarray(room)])
+    sig = _FlaggingSig(1, [_with_person(_scene(1), "red")])
+    conn = _cam_conn(sig, cam)
+    conn._exposure_settled = True
+    anchor = await conn._make_anchor("data:image/jpeg;base64,AA")
+    assert sig.calls == 2 and cam.reads == 2
+    assert eden.background_similarity(room, eden._uri_to_image(anchor)) > eden.BACKGROUND_MATCH_MIN
+
+
+async def test_repeated_flags_point_at_the_camera_picture_not_the_photo(
+    real_media: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(eden, "FLAG_RETRY_S", 0.0)
+    sig = _FlaggingSig(eden.ANCHOR_ATTEMPTS, [])
+    conn = _conn_with_frame(sig, _scene(1))
+    with pytest.raises(RuntimeError, match="safety filter") as err:
+        await conn._make_anchor("data:image/jpeg;base64,AA")
+    assert "camera" in str(err.value)
+    assert sig.calls == eden.ANCHOR_ATTEMPTS
+
+
 # --- a webcam that has only just opened, and dark rooms ------------------------------
 
 
