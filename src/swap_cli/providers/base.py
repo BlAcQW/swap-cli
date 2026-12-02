@@ -83,4 +83,8 @@ def get_provider(name: str) -> Provider:
         from .fal import FalProvider
 
         return FalProvider()
-    raise ValueError(f"unknown provider {name!r} — expected 'decart' or 'fal'")
+    if key == "eden":
+        from .eden import EdenProvider
+
+        return EdenProvider()
+    raise ValueError(f"unknown provider {name!r} — expected 'decart', 'fal' or 'eden'")

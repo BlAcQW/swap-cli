@@ -47,6 +47,8 @@ THUMB_SIZE = (140, 140)
 # "fal" everywhere (config, runtime, provider registry) — only the label the
 # user reads is aliased, so the vendor name never surfaces in the UI.
 _FAL_LABEL = "Agent Q"
+_EDEN_LABEL = "Eden"
+_PROVIDER_LABELS = {"decart": "Decart", "fal": _FAL_LABEL, "eden": _EDEN_LABEL}
 
 
 # Sprint 14l: settings panel helpers.
@@ -332,11 +334,11 @@ class SwapGUI(ctk.CTk):
                 provider_row, text="Provider", anchor="w", font=ctk.CTkFont(size=11)
             ).pack(anchor="w")
             self._provider_var = tk.StringVar(
-                value=_FAL_LABEL if (_wm_cfg.provider or "decart") == "fal" else "Decart"
+                value=_PROVIDER_LABELS.get(_wm_cfg.provider or "decart", "Decart")
             )
             ctk.CTkSegmentedButton(
                 provider_row,
-                values=["Decart", _FAL_LABEL],
+                values=["Decart", _FAL_LABEL, _EDEN_LABEL],
                 variable=self._provider_var,
                 command=lambda _v=None: self._on_provider_change(),
             ).pack(anchor="w", fill="x", pady=(2, 0))
@@ -759,7 +761,8 @@ class SwapGUI(ctk.CTk):
         var = getattr(self, "_provider_var", None)
         if var is None:
             return "decart"
-        return "fal" if var.get().strip() == _FAL_LABEL else "decart"
+        label = var.get().strip()
+        return next((k for k, v in _PROVIDER_LABELS.items() if v == label), "decart")
 
     def _on_provider_change(self, persist: bool = True) -> None:
         """Explain the tradeoff and persist the choice so it survives a restart.
@@ -777,6 +780,13 @@ class SwapGUI(ctk.CTk):
                     f"⚠ No {_FAL_LABEL} key yet — add one in ⚙ Settings, "
                     "or Live will fail."
                 )
+        elif provider == "eden":
+            hint = (
+                "Eden — changes only the person and keeps your room. Uses your "
+                f"{_FAL_LABEL} key. Switch takes effect next time you go Live."
+                if cfg.fal_api_key
+                else f"⚠ Eden needs your {_FAL_LABEL} key — add one in ⚙ Settings."
+            )
         else:
             hint = "Decart — the default realtime path (WebRTC)."
         if getattr(self, "_provider_hint", None) is not None:
