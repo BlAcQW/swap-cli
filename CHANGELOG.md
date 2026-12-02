@@ -5,6 +5,32 @@ All notable changes to swap-cli.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] — 2026-12-02 — Eden Live engine
+
+### Changed
+
+- **Prepaid sessions now run on Eden Live 14B.** Lucy on fal refuses new sessions
+  and is being retired on 2026-12-27. Eden changes only the person: the face, hair
+  and clothes from your photo are placed into your own camera picture, and your
+  room stays as it is. Prepaid prices are unchanged.
+
+### Added
+
+- **Your room is checked before going live.** If the engine's first frame lost
+  your room, it is made again (up to 3 tries). Works in front of a plain wall and
+  in dim light.
+- **A clear message for a black camera** (privacy shutter, Windows camera
+  permission, another app using it), shown before anything is charged.
+- **Safety-filter flags are retried with a new camera picture**, and the message
+  says to check what the camera shows rather than to change your photo.
+
+### Notes
+
+- Eden streams 832×480 at 16 fps and refreshes itself every 10 minutes
+  ("Refreshing the engine…").
+- When every Eden runner is in use you'll see "The video engine is busy right
+  now"; try again a minute later.
+
 ## [0.1.10] — 2026-10-03 — prepaid UI + watermark switch
 
 ### Fixed
