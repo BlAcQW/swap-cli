@@ -259,6 +259,9 @@ async def test_byok_without_a_fal_key_is_refused_before_connecting() -> None:
 async def test_session_open_asks_for_eden_and_reads_its_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from swap_cli.providers import vidu_bridge
+
+    monkeypatch.setattr(vidu_bridge, "find_browser", lambda: "/usr/bin/browser")
     sent: dict = {}
 
     async def fake_post(path: str, payload=None, timeout=None):
@@ -277,7 +280,7 @@ async def test_session_open_asks_for_eden_and_reads_its_fields(
 
     monkeypatch.setattr(credits, "_post", fake_post)
     m = await credits.session_open()
-    assert sent == {"path": "session/open", "engine": "eden"}
+    assert sent == {"path": "session/open", "engines": ["vidu", "eden"], "engine": "eden"}
     assert (m.engine, m.ice_servers, m.scene_prompt) == (
         "eden",
         ({"urls": "turn:t"},),

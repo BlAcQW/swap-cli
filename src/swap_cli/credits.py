@@ -68,9 +68,9 @@ class ManagedSession:
     balance: int
     max_seconds: int
     heartbeat_interval: int
-    # Which engine the backend gave us. "eden" sessions signal through the
-    # backend (it holds the only key the engine accepts); an older backend that
-    # doesn't know Eden replies with a fal token instead, so "fal" is the default.
+    # Which engine the backend gave us. "eden" and "vidu" sessions run through
+    # the backend (it holds the only keys those engines accept); an older backend
+    # that knows neither replies with a fal token instead, so "fal" is the default.
     engine: str = "fal"
     ice_servers: tuple[dict[str, Any], ...] = ()
     scene_prompt: str = ""
@@ -106,9 +106,7 @@ async def _post(
         async with httpx.AsyncClient(timeout=timeout or TIMEOUT_S) as client:
             response = await client.post(url, json=body)
     except httpx.RequestError as err:
-        raise CreditsError(
-            "network", f"Couldn't reach the credit server: {err}"
-        ) from err
+        raise CreditsError("network", f"Couldn't reach the credit server: {err}") from err
 
     try:
         parsed = response.json()
@@ -166,13 +164,23 @@ async def redeem(code: str) -> Balance:
     )
 
 
+def _supported_engines() -> list[str]:
+    """Vidu needs Edge or Chrome for its video room; without one, don't offer it
+    (the backend then falls back to Eden)."""
+    from .providers.vidu_bridge import find_browser
+
+    return ["vidu", "eden"] if find_browser() else ["eden"]
+
+
 async def session_open() -> ManagedSession:
     """Reserve a metered session and get the provider token to stream with.
 
     Nothing is charged here — billing starts on the first tick, which the client
     sends once frames are actually flowing.
     """
-    data = await _post("session/open", {"engine": "eden"})
+    # `engines`: what this app can run, best first; the backend picks per its
+    # admin switch. `engine` keeps 0.1.11-era backends (Eden or fal) working.
+    data = await _post("session/open", {"engines": _supported_engines(), "engine": "eden"})
     ice = data.get("iceServers")
     return ManagedSession(
         session_id=str(data.get("sessionId", "")),

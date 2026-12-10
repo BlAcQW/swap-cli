@@ -30,6 +30,11 @@ datas += [
         os.path.join(ROOT, "src", "swap_cli", "assets", "watermark_default.png"),
         os.path.join("swap_cli", "assets"),
     ),
+    # The page the Vidu engine opens in a headless browser (vidu_bridge.py).
+    (
+        os.path.join(ROOT, "src", "swap_cli", "assets", "vidu_bridge.html"),
+        os.path.join("swap_cli", "assets"),
+    ),
 ]
 
 # Native-backed packages PyInstaller can under-discover via static analysis.
@@ -37,6 +42,7 @@ hiddenimports = (
     collect_submodules("av")
     + collect_submodules("aiortc")
     + collect_submodules("pyvirtualcam")
+    + collect_submodules("websockets")
     + ["pygrabber", "pygrabber.dshow_graph"]
 )
 
