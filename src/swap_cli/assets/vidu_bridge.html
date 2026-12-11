@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>swap engine video</title>
+<!-- Vidu streams through Alibaba Cloud RTC; this is the SDK Vidu's own demo loads. -->
+<!-- Pinned: the browser refuses the file if it ever differs from 7.1.9 as reviewed. -->
+<script src="https://g.alicdn.com/apsara-media-box/imp-web-rtc/7.1.9/aliyun-rtc-sdk.js"
+        integrity="sha384-gsmtiwEetIBwVqc2+k54DXCI8jY1FToUBqL651e25rnYqrZfcbPQoYyEYI6kthUD"
+        crossorigin="anonymous"></script>
+</head>
+<body>
+<video id="localPreviewer" muted playsinline style="width:1px;height:1px"></video>
+<script>
+"use strict";
+// The app (127.0.0.1) streams camera frames in as JPEG and takes edited frames
+// back as JPEG over this socket. The RTC SDK never sees a real camera: the
+// browser runs with fake devices, and getUserMedia below returns a canvas fed
+// with the app's frames.
+const ws = new WebSocket("ws://" + location.host + location.pathname + "ws");
+ws.binaryType = "arraybuffer";
+
+const cam = document.createElement("canvas");
+cam.width = 1280;
+cam.height = 720;
+const camCtx = cam.getContext("2d");
+let camStream = null;
+let fps = 20;
+let engine = null;
+let renderUid = "";
+let outVideo = null;
+let grabTimer = null;
+
+function status(state, detail) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "status", state: state, detail: detail ? String(detail) : "" }));
+  }
+}
+
+// Stray page errors (e.g. the SDK's own interrupted play() calls) are only
+// reported as warnings; real failures surface through join and the RTC events.
+window.addEventListener("error", (e) => status("warn", "page: " + (e.message || e)));
+window.addEventListener("unhandledrejection", (e) => status("warn", "page: " + ((e.reason && e.reason.message) || e.reason)));
+
+function cameraTrack() {
+  if (!camStream) camStream = cam.captureStream(fps);
+  return camStream.getVideoTracks()[0].clone();
+}
+
+let silentAudio = null;
+function silentAudioTrack() {
+  if (!silentAudio) {
+    const ac = new AudioContext();
+    const dst = ac.createMediaStreamDestination();
+    const gain = ac.createGain();
+    gain.gain.value = 0;
+    const osc = ac.createOscillator();
+    osc.connect(gain).connect(dst);
+    osc.start();
+    silentAudio = dst.stream.getAudioTracks()[0];
+  }
+  return silentAudio.clone();
+}
+
+navigator.mediaDevices.getUserMedia = async (constraints) => {
+  const stream = new MediaStream();
+  if (constraints && constraints.video) stream.addTrack(cameraTrack());
+  if (constraints && constraints.audio) stream.addTrack(silentAudioTrack());
+  return stream;
+};
+
+async function drawCameraFrame(buffer) {
+  const bitmap = await createImageBitmap(new Blob([buffer], { type: "image/jpeg" }));
+  if (cam.width !== bitmap.width || cam.height !== bitmap.height) {
+    cam.width = bitmap.width;
+    cam.height = bitmap.height;
+  }
+  camCtx.drawImage(bitmap, 0, 0);
+  bitmap.close();
+}
+
+async function optional(name, ...args) {
+  if (engine && typeof engine[name] === "function") return engine[name](...args);
+}
+
+async function join(msg) {
+  fps = msg.fps || 20;
+  renderUid = msg.renderUid;
+  if (msg.width && msg.height) {
+    cam.width = msg.width;
+    cam.height = msg.height;
+  }
+  if (!window.AliRtcEngine) throw new Error("rtc_sdk_not_loaded");
+  const support = await window.AliRtcEngine.isSupported();
+  if (!support.support) throw new Error("rtc_unsupported: " + (support.reason || "unknown"));
+  window.AliRtcEngine.setLogLevel(3);
+  engine = window.AliRtcEngine.getInstance();
+  engine.on("bye", (code) => status("bye", code));
+  engine.on("remoteUserOffLineNotify", (uid) => { if (uid === renderUid) status("remote_left", uid); });
+  engine.on("videoSubscribeStateChanged", (uid, oldState, newState) => {
+    if (uid === renderUid && newState === 3) attachRemote(uid);
+  });
+  engine.on("authInfoExpired", () => status("error", "rtc_auth_expired"));
+  await optional("setChannelProfile", "communication");
+  await optional("setDefaultPublishLocalVideoStream", true);
+  await optional("setDefaultPublishLocalAudioStream", false);
+  await optional("setDefaultSubscribeAllRemoteAudioStreams", false);
+  await optional("setDefaultSubscribeAllRemoteVideoStreams", true);
+  await engine.joinChannel(msg.rtc.token, msg.rtc.userId);
+  await optional("setLocalViewConfig", "localPreviewer", 1);
+  await optional("startPreview", 1);
+  await optional("publishLocalVideoStream", true);
+  status("joined");
+}
+
+function attachRemote(uid) {
+  if (outVideo) return;
+  outVideo = document.createElement("video");
+  outVideo.muted = true;
+  outVideo.autoplay = true;
+  outVideo.playsInline = true;
+  document.body.appendChild(outVideo);
+  engine.setRemoteViewConfig(outVideo, uid, 1);
+  outVideo.play().catch(() => {});
+  status("remote", uid);
+  startGrabbing();
+}
+
+function startGrabbing() {
+  const grab = document.createElement("canvas");
+  const ctx = grab.getContext("2d");
+  let busy = false;
+  let lastTime = -1;
+  grabTimer = setInterval(() => {
+    const v = outVideo;
+    if (!v || busy || !v.videoWidth || ws.readyState !== WebSocket.OPEN) return;
+    if (v.currentTime === lastTime || ws.bufferedAmount > 4 * 1024 * 1024) return;
+    lastTime = v.currentTime;
+    if (grab.width !== v.videoWidth || grab.height !== v.videoHeight) {
+      grab.width = v.videoWidth;
+      grab.height = v.videoHeight;
+    }
+    ctx.drawImage(v, 0, 0);
+    busy = true;
+    grab.toBlob((blob) => {
+      busy = false;
+      if (blob) blob.arrayBuffer().then((buf) => ws.send(buf));
+    }, "image/jpeg", 0.85);
+  }, Math.max(15, Math.floor(1000 / (fps * 2))));
+}
+
+async function leave() {
+  if (grabTimer) clearInterval(grabTimer);
+  grabTimer = null;
+  if (outVideo) outVideo.remove();
+  outVideo = null;
+  const e = engine;
+  engine = null;
+  if (e) {
+    try { await e.leaveChannel(); } catch (err) {}
+    try { if (typeof e.destroy === "function") await e.destroy(); } catch (err) {}
+  }
+}
+
+ws.onmessage = (event) => {
+  if (typeof event.data !== "string") {
+    drawCameraFrame(event.data).catch(() => {});
+    return;
+  }
+  const msg = JSON.parse(event.data);
+  if (msg.type === "join") {
+    leave().then(() => join(msg)).catch((e) => status("error", (e && e.message) || e));
+  } else if (msg.type === "leave") {
+    leave();
+  }
+};
+// The app went away (closed, crashed): leave the room and close, so nothing
+// keeps streaming or holding the session.
+ws.onclose = () => { leave().finally(() => window.close()); };
+ws.onopen = () => status(window.AliRtcEngine ? "page_ready" : "error", window.AliRtcEngine ? "" : "rtc_sdk_not_loaded");
+</script>
+</body>
+</html>

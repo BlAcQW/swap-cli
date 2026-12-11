@@ -259,7 +259,12 @@ async def run_session(opts: RunOptions) -> None:
             managed = await credits.session_open()
         except credits.CreditsError as err:
             raise RuntimeError(str(err)) from err
-        if managed.engine == "eden":
+        if managed.engine == "vidu":
+            # Vidu: the backend creates each live session (with the reference
+            # photo) once the app is ready to join it.
+            opts = replace(opts, provider="vidu", managed_session_id=managed.session_id)
+            provider = get_provider("vidu")
+        elif managed.engine == "eden":
             # The backend chose Eden for this prepaid session; switch engine to
             # match. An older backend replies with a fal token and keeps fal.
             opts = replace(
@@ -471,10 +476,11 @@ def _build_watermark_remover(opts: RunOptions) -> Any:
     this module (consistent with the lazy decart/aiortc imports above).
     Never raises — a misconfigured remover degrades to no removal.
     """
-    # fal and Eden stream no badge, so there is nothing to remove — and the
-    # remover's near-white search could only ever paint over real pixels
+    # fal, Eden and Vidu stream no badge, so there is nothing to remove — and
+    # the remover's near-white search could only ever paint over real pixels
     # (collars, skin highlights). Every prepaid session runs on one of them.
-    if (opts.provider or "").strip().lower() in ("fal", "eden"):
+    # Vidu's terms also forbid altering any AI-content marks in its output.
+    if (opts.provider or "").strip().lower() in ("fal", "eden", "vidu"):
         if opts.remove_watermark:
             print("[runtime] watermark removal skipped — engine streams no badge", flush=True)
         return None

@@ -57,7 +57,7 @@ dependencies = [
     # The fal provider talks fal's realtime protocol directly (msgpack over a
     # websocket) — see providers/fal.py. Both ship with fal-client too, but make
     # them explicit so the provider doesn't depend on that transitively.
-    "websockets>=12",
+    "websockets>=13",  # the asyncio client/server API the Vidu engine uses
     "msgpack>=1.0",
     "aiortc>=1.9",
     "av>=11.0",
@@ -127,7 +127,7 @@ allow-direct-references = true
 packages = ["src/swap_cli"]
 # Ship the bundled watermark template (and any future data assets) even
 # though *.png would otherwise be excluded by VCS-based file selection.
-artifacts = ["src/swap_cli/assets/*.png"]
+artifacts = ["src/swap_cli/assets/*.png", "src/swap_cli/assets/*.html"]
 
 [tool.ruff]
 line-length = 100
