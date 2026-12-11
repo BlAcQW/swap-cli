@@ -6,7 +6,8 @@ on:
   push:
     tags:
       - "v*"
-             workflow_dispatch:
+  workflow_dispatch:
+
 # Trusted Publishing (OIDC) — no API token sitting in repo secrets.
 # Maintainer registers swap-cli as a Trusted Publisher on PyPI once:
 #   PyPI → Account → Publishing → Add a new pending publisher
@@ -51,4 +52,6 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: false
         # No `with: password:` line — OIDC handles auth via id-token.
