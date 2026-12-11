@@ -5,6 +5,30 @@ All notable changes to swap-cli.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] — 2026-12-11 — Vidu S3 engine
+
+### Added
+
+- **Vidu S3 live editing engine for prepaid sessions.** Vidu replaces only the
+  person with the one in your photo and keeps your room, at about 20 fps. It
+  goes live in about 10 seconds, and changing the photo mid-session takes a few
+  seconds without starting a new session. The backend decides which engine a
+  session uses; until it switches to Vidu, prepaid sessions run on Eden as in
+  0.1.11.
+- If a Vidu session drops, it reconnects on its own. If your camera stops
+  sending pictures, you're told to check it.
+- If Vidu's safety check refuses the photo or stops a session, you see a clear
+  message and the app does not retry.
+
+### Notes
+
+- Vidu needs Microsoft Edge or Google Chrome installed (every Windows 10/11 PC
+  has Edge). The app runs it hidden in the background; it never opens your
+  webcam itself. Without either browser, prepaid sessions stay on Eden.
+- On Windows with Smart App Control, start the app with
+  `python -m swap_cli gui` and update with
+  `python -m pip install --upgrade swap-cli`.
+
 ## [0.1.11] — 2026-12-02 — Eden Live engine
 
 ### Changed
