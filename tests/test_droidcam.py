@@ -8,6 +8,7 @@ pixel packing the driver renders.
 
 from __future__ import annotations
 
+import contextlib
 import struct
 import sys
 from pathlib import Path
@@ -159,6 +160,53 @@ async def test_sink_refuses_to_open_off_windows() -> None:
 def test_driver_detection_is_false_off_windows() -> None:
     if sys.platform == "win32":  # pragma: no cover
         pytest.skip("registry probe only meaningful on Windows")
+    assert droidcam.is_driver_installed() is False
+
+
+class _FakeWinreg:
+    """Stands in for winreg on any OS: `present` lists (hive, view) pairs where
+    SOFTWARE\\DroidCam exists."""
+
+    HKEY_LOCAL_MACHINE = 1
+    HKEY_CURRENT_USER = 2
+    KEY_READ = 0x20019
+    KEY_WOW64_64KEY = 0x0100
+    KEY_WOW64_32KEY = 0x0200
+
+    def __init__(self, present=()):
+        self.present = set(present)
+        self.opened: list[tuple[int, int]] = []
+
+    def OpenKey(self, hive, path, reserved=0, access=0):  # noqa: N802 - winreg's name
+        view = access & (self.KEY_WOW64_64KEY | self.KEY_WOW64_32KEY)
+        self.opened.append((hive, view))
+        if path == r"SOFTWARE\DroidCam" and (hive, view) in self.present:
+            return contextlib.nullcontext()
+        raise OSError("not found")
+
+
+def _as_windows(monkeypatch, winreg, cameras=()):
+    monkeypatch.setattr(droidcam.sys, "platform", "win32")
+    monkeypatch.setitem(sys.modules, "winreg", winreg)
+    monkeypatch.setattr(droidcam, "_camera_names", lambda: list(cameras))
+
+
+def test_driver_found_when_windows_lists_a_droidcam_camera(monkeypatch) -> None:
+    # The registry key isn't always there, but the camera is what matters.
+    _as_windows(monkeypatch, _FakeWinreg(), cameras=["HD Webcam", "DroidCam Video"])
+    assert droidcam.is_driver_installed() is True
+
+
+def test_driver_found_in_the_32_bit_registry_view(monkeypatch) -> None:
+    # The DroidCam installer is 32-bit, so its key lives under WOW6432Node.
+    winreg = _FakeWinreg(present={(_FakeWinreg.HKEY_LOCAL_MACHINE, _FakeWinreg.KEY_WOW64_32KEY)})
+    _as_windows(monkeypatch, winreg)
+    assert droidcam.is_driver_installed() is True
+    assert (_FakeWinreg.HKEY_LOCAL_MACHINE, _FakeWinreg.KEY_WOW64_32KEY) in winreg.opened
+
+
+def test_driver_missing_when_neither_registry_nor_camera_list_has_it(monkeypatch) -> None:
+    _as_windows(monkeypatch, _FakeWinreg(), cameras=["HD Webcam", "OBS Virtual Camera"])
     assert droidcam.is_driver_installed() is False
 
 

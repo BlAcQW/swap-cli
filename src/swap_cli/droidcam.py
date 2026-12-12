@@ -350,13 +350,46 @@ class DroidCamSink:
         self.close()
 
 
+def _camera_names() -> list[str]:
+    """Cameras Windows lists (DirectShow friendly names), without opening any."""
+    from .devices import _friendly_names
+
+    return list(_friendly_names().values())
+
+
+def _registry_key_present() -> bool:
+    """SOFTWARE\\DroidCam in either registry view. The installer is 32-bit, so
+    on 64-bit Windows its key sits under WOW6432Node, which a 64-bit Python
+    only sees when it asks for the 32-bit view explicitly."""
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - non-Windows
+        return False
+    views = (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in views:
+            try:
+                with winreg.OpenKey(hive, r"SOFTWARE\DroidCam", 0, winreg.KEY_READ | view):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def is_driver_installed() -> bool:
     """True when DroidCam's camera driver looks present.
 
-    Checks the registry key the drivers create rather than probing the shared
-    memory, so `swap doctor` can report it without opening any handles.
+    Either its registry key exists (either view) or Windows lists a camera named
+    DroidCam ("Droidcam Video") — the device the driver adds, and what the call
+    apps show. Neither check opens a camera or the driver's shared memory.
     """
     if sys.platform != "win32":
+        return False
+    if _registry_key_present():
+        return True
+    try:
+        return any("droidcam" in (name or "").lower() for name in _camera_names())
+    except Exception:
         return False
     try:
         import winreg
