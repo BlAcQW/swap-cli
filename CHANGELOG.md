@@ -5,6 +5,15 @@ All notable changes to swap-cli.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] — 2026-12-12
+
+### Fixed
+
+- **Settings no longer warns "DroidCam drivers not found" when they are
+  installed.** The check missed drivers whose registry entry sits in the 32-bit
+  view (or that have none). It now also accepts a camera named DroidCam in
+  Windows' camera list. Live's DroidCam output itself was not affected.
+
 ## [0.1.12] — 2026-12-11 — Vidu S3 engine
 
 ### Added
