@@ -17,6 +17,8 @@ import numpy as np
 
 # Rates most devices accept, tried after the one we want and the device's own.
 _FALLBACK_RATES = (48_000, 44_100)
+FADE_S = 0.008  # fade at phrase edges, so a cut mid-waveform doesn't click
+MAX_BUFFER_S = 30.0  # never queue more than this; beyond it the oldest goes
 
 
 def load_sounddevice() -> Any:
@@ -81,6 +83,10 @@ class OutputBuffer:
     the voice is kept in step with the delayed video. Audio that is already
     late starts at once. Everything plays strictly in write order, so phrases
     never overlap: a scheduled phrase waits for the one before it to finish.
+
+    It never holds more than MAX_BUFFER_S: if the device stops draining it (a
+    dead output), the oldest audio is dropped rather than growing forever.
+    `last_read` says when the device last asked for audio (for the watchdog).
     """
 
     def __init__(
@@ -98,6 +104,9 @@ class OutputBuffer:
         # Called (from the audio thread) with how late each scheduled write
         # actually started, in seconds (≈0 when on time).
         self.on_start: Callable[[float], None] | None = None
+        self.max_seconds = MAX_BUFFER_S
+        self.dropped = 0  # samples thrown away by the cap
+        self.last_read: float | None = None  # monotonic time of the last device callback
         self._clock = clock
         self._lock = threading.Lock()
         self._chunks: deque[list[Any]] = deque()  # [samples, not_before | None]
@@ -110,13 +119,42 @@ class OutputBuffer:
         with self._lock:
             return self._pending
 
-    def write(self, samples: np.ndarray, not_before: float | None = None) -> None:
-        mono = np.asarray(samples, dtype=np.int16).reshape(-1)
+    def write(
+        self, samples: np.ndarray, not_before: float | None = None, *, fade_in: bool = False
+    ) -> None:
+        mono = np.asarray(samples, dtype=np.int16).reshape(-1).copy()
         if mono.size == 0:
             return
+        if fade_in:
+            n = min(mono.size, max(1, int(FADE_S * self.rate)))
+            mono[:n] = (mono[:n] * (np.arange(n) / n)).astype(np.int16)
         with self._lock:
-            self._chunks.append([mono.copy(), not_before])
+            self._chunks.append([mono, not_before])
             self._pending += mono.size
+            limit = int(self.max_seconds * self.rate)
+            while self._pending > limit and len(self._chunks) > 1:
+                gone = self._chunks.popleft()[0].size - self._offset
+                self._offset = 0
+                self._pending -= gone
+                self.dropped += gone
+
+    def fade_out_tail(self) -> None:
+        """Fade the last few ms not yet played to silence (end of a phrase)."""
+        with self._lock:
+            n = max(1, int(FADE_S * self.rate))
+            done = 0  # samples faded so far, counted back from the end
+            for index in range(len(self._chunks) - 1, -1, -1):
+                samples = self._chunks[index][0]
+                start = self._offset if index == 0 else 0
+                take = min(n - done, samples.size - start)
+                if take <= 0:
+                    break
+                distance = np.arange(take - 1, -1, -1) + done  # 0 at the very end
+                tail = samples[samples.size - take :]
+                samples[samples.size - take :] = (tail * (distance / n)).astype(np.int16)
+                done += take
+                if done >= n:
+                    break
 
     def clear(self) -> None:
         with self._lock:
@@ -173,6 +211,7 @@ class OutputBuffer:
     def callback(self, outdata: Any, frames: int, time_info: Any, status: Any) -> None:
         """sounddevice RawOutputStream callback. Must never raise."""
         try:
+            self.last_read = self._clock()
             mono = self.read(frames)
             data = np.repeat(mono, self.channels) if self.channels > 1 else mono
             outdata[:] = data.astype("<i2", copy=False).tobytes()

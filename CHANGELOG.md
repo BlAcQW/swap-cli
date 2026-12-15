@@ -43,7 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - While a phrase is being changed, the call hears silence — never your real
   voice. If a phrase can't be changed, it is skipped and you see a notice.
 - If voice stops (minutes used up, the voice service busy), the video session
-  keeps going.
+  keeps going. If your microphone or the virtual cable stops working (for
+  example, it's unplugged), voice stops and tells you which one.
+- A changed phrase that comes back too late to fit the conversation is skipped
+  rather than played out of time, and you're told if this keeps happening.
+  Skipped phrases may still use voice minutes.
+- With lip sync on, the call's video eases into the delay over a few seconds
+  when voice starts (and back out when it stops) instead of freezing or jumping.
 - **Test voice** plays one sentence back through your speakers and uses voice
   minutes.
 - You still need a virtual audio cable for calls: VB-Cable on Windows,

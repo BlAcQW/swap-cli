@@ -103,3 +103,10 @@ def test_parse_wallet() -> None:
     # A backend from before voice minutes sends nothing at all.
     assert parse_wallet(None) is None
     assert parse_wallet("garbage") is None
+
+
+def test_to_seconds_survives_infinity_and_huge_numbers() -> None:
+    """Review #9: float('inf') raised OverflowError."""
+    assert to_seconds("inf") == 0
+    assert to_seconds(float("-inf")) == 0
+    assert to_seconds("nan") == 0

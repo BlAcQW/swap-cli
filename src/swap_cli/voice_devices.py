@@ -5,6 +5,9 @@ timestamps each microphone block on PortAudio's thread with time.monotonic()
 (the clock voice/video sync runs on), turns it into mono at the server's input
 rate on the event loop, and hands it on. Output is fed only from OutputBuffer,
 which plays silence when it has nothing — the microphone is never routed there.
+
+problem() reports a device that has died (unplugged, driver gone): a stream
+PortAudio says is no longer active, or one whose callback has gone quiet.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from .voice_audio import (
     stream_latency,
     to_mono,
 )
+
+WATCH_INTERVAL_S = 0.25
 
 
 def _close(stream: Any) -> None:
@@ -52,11 +57,13 @@ class VoiceDevices:
         self._in_stream: Any = None
         self._out_stream: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._on_block: Callable[[np.ndarray, float], None] | None = None
+        self._on_block: Callable[[np.ndarray, float, bool], None] | None = None
         self._channels = 1
         self._resampler: LinearResampler | None = None
         self._in_latency = 0.0
         self._input_open = False
+        self._started_at: float | None = None
+        self._last_mic: float | None = None
 
     @property
     def out_rate(self) -> int:
@@ -68,7 +75,7 @@ class VoiceDevices:
         input_rate: int,
         output_rate: int,
         loop: asyncio.AbstractEventLoop,
-        on_block: Callable[[np.ndarray, float], None],
+        on_block: Callable[[np.ndarray, float, bool], None],
     ) -> None:
         """Output first (no point capturing speech nobody will hear), then the
         mic. Raises RuntimeError naming the device that failed."""
@@ -105,6 +112,41 @@ class VoiceDevices:
     def start(self) -> None:
         self._out_stream.start()
         self._in_stream.start()
+        self._started_at = time.monotonic()
+
+    async def watch(
+        self,
+        on_problem: Callable[[str], None],
+        *,
+        mic_stall_s: float,
+        output_stall_s: float,
+        interval: float = WATCH_INTERVAL_S,
+    ) -> None:
+        """Check the devices every `interval` until one fails, then report it."""
+        while True:
+            await asyncio.sleep(interval)
+            found = self.problem(time.monotonic(), mic_stall_s=mic_stall_s,
+                                 output_stall_s=output_stall_s)
+            if found is not None:
+                on_problem(found)
+                return
+
+    def problem(self, now: float, *, mic_stall_s: float, output_stall_s: float) -> str | None:
+        """"output" or "microphone" if that device has stopped working."""
+        if self._started_at is None:
+            return None
+        out = self._out_stream
+        if out is not None:
+            if getattr(out, "active", True) is False:
+                return "output"
+            if now - (self._buffer.last_read or self._started_at) > output_stall_s:
+                return "output"
+        if self._input_open and self._in_stream is not None:
+            if getattr(self._in_stream, "active", True) is False:
+                return "microphone"
+            if now - (self._last_mic or self._started_at) > mic_stall_s:
+                return "microphone"
+        return None
 
     def close_input(self) -> None:
         """Stop listening now; output keeps playing what's queued."""
@@ -123,15 +165,19 @@ class VoiceDevices:
         loop = self._loop
         if loop is None or not self._input_open:
             return
-        captured = time.monotonic() - self._in_latency
+        now = time.monotonic()
+        self._last_mic = now
+        captured = now - self._in_latency
+        # PortAudio flags audio it had to throw away before we got it.
+        overflow = bool(getattr(status, "input_overflow", False)) if status else False
         data = bytes(indata)
         with contextlib.suppress(RuntimeError):  # loop already closed
-            loop.call_soon_threadsafe(self._deliver, data, captured)
+            loop.call_soon_threadsafe(self._deliver, data, captured, overflow)
 
-    def _deliver(self, data: bytes, captured: float) -> None:
+    def _deliver(self, data: bytes, captured: float, overflow: bool = False) -> None:
         if not self._input_open or self._on_block is None:
             return
         samples = to_mono(np.frombuffer(data, dtype="<i2"), self._channels)
         if self._resampler is not None:
             samples = self._resampler.process(samples)
-        self._on_block(samples, captured)
+        self._on_block(samples, captured, overflow)

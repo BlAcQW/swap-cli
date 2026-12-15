@@ -498,25 +498,29 @@ def _sync_delay(opts: RunOptions) -> float | None:
 def _video_delay_for(opts: RunOptions, voice_box: list[Any]) -> Callable[[], float] | None:
     """How long the virtual camera holds frames back, read per frame.
 
-    max(0, D - engine latency + offset) while the voice track is alive, 0
-    otherwise — so video is never delayed without a voice to wait for. None
-    when sync is off: the Display then behaves exactly as before.
+    Aims for max(0, D - engine latency + offset) while the voice changer is
+    actually running (devices open, converting) and 0 otherwise — so video is
+    never delayed without a voice to wait for. The hold moves there gradually
+    (HoldRamp), so the call's video slows or speeds up briefly instead of
+    freezing for seconds when voice starts or jumping when it stops. None when
+    sync is off: the Display then behaves exactly as before.
     """
     delay = _sync_delay(opts)
     if delay is None:
         return None
     from .config import clamp_sync_offset
-    from .video_delay import video_hold
+    from .video_delay import HoldRamp, video_hold
 
     engine = opts.provider
+    ramp = HoldRamp()
 
     def _hold() -> float:
         track = voice_box[0]
-        if track is None or track.finished:
-            return 0.0
+        if track is None or not getattr(track, "running", False):
+            return ramp.step(0.0)
         live = opts.voice_sync_offset_live
         offset = live() if live is not None else opts.voice_sync_offset
-        return video_hold(delay, engine, clamp_sync_offset(offset))
+        return ramp.step(video_hold(delay, engine, clamp_sync_offset(offset)))
 
     return _hold
 

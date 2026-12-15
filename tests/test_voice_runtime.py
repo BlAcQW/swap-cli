@@ -120,6 +120,33 @@ def test_default_microphone_is_allowed() -> None:
 
 class _Alive:
     finished = False
+    running = True
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+def ramp_clock(monkeypatch):  # type: ignore[no-untyped-def]
+    """Drive the video-hold ramp with a fake clock."""
+    from swap_cli import video_delay
+
+    clock = _Clock()
+    real = video_delay.HoldRamp
+    monkeypatch.setattr(video_delay, "HoldRamp", lambda: real(clock=clock))
+    return clock
+
+
+def _settled(hold, clock):  # type: ignore[no-untyped-def]
+    """Read the hold after the ramp has had time to arrive."""
+    hold()
+    clock.t += 60.0
+    return hold()
 
 
 def _sync_opts(**kwargs):  # type: ignore[no-untyped-def]
@@ -148,25 +175,40 @@ def test_no_sync_means_no_video_delay_hook_at_all() -> None:
     assert runtime._video_delay_for(_opts(), [None]) is None
 
 
-def test_video_is_held_only_while_the_voice_track_runs() -> None:
+def test_video_is_held_only_while_the_voice_track_runs(ramp_clock) -> None:  # type: ignore[no-untyped-def]
     box: list = [None]
     hold = runtime._video_delay_for(_sync_opts(), box)
-    assert hold() == 0.0  # voice hasn't started yet
+    assert _settled(hold, ramp_clock) == 0.0  # voice hasn't started yet
     box[0] = _Alive()
-    assert hold() == pytest.approx(5.0 - 0.8)  # Vidu shows lips ~0.8 s late already
-    box[0].finished = True
-    assert hold() == 0.0  # voice stopped for good: back to live video
+    box[0].running = False  # track exists, devices not open yet (review #6)
+    assert _settled(hold, ramp_clock) == 0.0
+    box[0].running = True
+    # Vidu shows lips ~0.8 s late already.
+    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 0.8)
+    box[0].running = False  # voice stopped for good: back to live video
+    assert _settled(hold, ramp_clock) == 0.0
 
 
-def test_engine_latency_and_offsets() -> None:
+def test_the_hold_eases_in_rather_than_freezing_the_video(ramp_clock) -> None:  # type: ignore[no-untyped-def]
     box: list = [_Alive()]
-    assert runtime._video_delay_for(_sync_opts(provider="eden"), box)() == pytest.approx(4.5)
+    hold = runtime._video_delay_for(_sync_opts(provider="eden"), box)
+    assert hold() == 0.0
+    ramp_clock.t += 2.0
+    assert hold() == pytest.approx(1.0)  # ≤ 1 s of hold per 2 s
+    ramp_clock.t += 2.0
+    assert hold() == pytest.approx(2.0)
+
+
+def test_engine_latency_and_offsets(ramp_clock) -> None:  # type: ignore[no-untyped-def]
+    box: list = [_Alive()]
+    eden = runtime._video_delay_for(_sync_opts(provider="eden"), box)
+    assert _settled(eden, ramp_clock) == pytest.approx(4.5)
     fixed = runtime._video_delay_for(_sync_opts(provider="decart", voice_sync_offset=0.5), box)
-    assert fixed() == pytest.approx(5.2)
+    assert _settled(fixed, ramp_clock) == pytest.approx(5.2)
     live = {"offset": -0.3}
     hold = runtime._video_delay_for(
         _sync_opts(provider="decart", voice_sync_offset_live=lambda: live["offset"]), box
     )
-    assert hold() == pytest.approx(4.4)
+    assert _settled(hold, ramp_clock) == pytest.approx(4.4)
     live["offset"] = 9.0  # clamped to +1.5
-    assert hold() == pytest.approx(6.2)
+    assert _settled(hold, ramp_clock) == pytest.approx(6.2)

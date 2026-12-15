@@ -17,7 +17,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from voice_fakes import FakeAudio, Player, Reply, VoiceServer, concat, room, speech  # noqa: E402
+from voice_fakes import (  # noqa: E402
+    FakeAudio,
+    Player,
+    Reply,
+    VoiceServer,
+    concat,
+    room,
+    speech,
+    wait_for,
+)
 
 from swap_cli import config, voice_devices  # noqa: E402
 from swap_cli.voice_audio import OutputBuffer  # noqa: E402
@@ -205,8 +214,12 @@ async def test_each_phrase_is_scheduled_its_delay_after_it_was_spoken(monkeypatc
     statuses: list[str] = []
     scheduled: list[float | None] = []
     write = track._buffer.write
-    track._buffer.write = lambda s, not_before=None: (scheduled.append(not_before),  # type: ignore[method-assign]
-                                                      write(s, not_before))[1]
+    def spy(samples, not_before=None, **kw):  # type: ignore[no-untyped-def]
+        scheduled.append(not_before)
+        write(samples, not_before, **kw)
+
+    track._buffer.write = spy  # type: ignore[method-assign]
+    track.mic_stall_s = track.output_stall_s = 60.0
     track.start(on_status=statuses.append)
     while not audio_dev.inputs:
         await asyncio.sleep(0.005)
@@ -217,8 +230,7 @@ async def test_each_phrase_is_scheduled_its_delay_after_it_was_spoken(monkeypatc
         for i in range(0, len(audio), 320):
             audio_dev.input.callback(audio[i : i + 320].tobytes(), 320, None, None)
             await asyncio.sleep(0)
-        while len(player.nonzero()) < 2400:
-            await asyncio.sleep(0.005)
+        await wait_for(lambda: len(player.nonzero()) >= 2000)
         first = scheduled[0]
         assert first is not None and all(s is None for s in scheduled[1:])
         spoken = first - 0.3
@@ -239,26 +251,46 @@ async def test_without_sync_nothing_is_scheduled() -> None:
     await track.stop()
 
 
-def test_late_phrases_are_reported_once() -> None:
-    track = VoiceTrack(VoiceTrackOptions(voice_id="v1", sync_delay=5.0), catalog=CATALOG,
-                       audio=FakeAudio())
+def _monitor(sync: bool = True):  # type: ignore[no-untyped-def]
+    from swap_cli.voice_playback import LateMonitor
+
+    clock = Clock(0.0)
     notices: list[str] = []
-    track._on_status = notices.append
+    return LateMonitor(notices.append, sync=sync, clock=clock), notices, clock
+
+
+def test_late_starts_are_reported_and_repeated_but_rate_limited() -> None:
+    monitor, notices, clock = _monitor()
     for _ in range(4):
-        track._record_start(0.5)
+        monitor.started(0.5)
     assert notices == []  # too few phrases to judge yet
-    track._record_start(0.5)
-    assert len(notices) == 1 and "increase the sync delay" in notices[0]
+    monitor.started(0.5)
+    assert len(notices) == 1 and "Increase the sync delay" in notices[0]
     for _ in range(20):
-        track._record_start(0.5)
-    assert len(notices) == 1
+        clock.t += 1.0
+        monitor.started(0.5)
+    assert len(notices) == 1  # not more often than every 30 s…
+    clock.t += 30.0
+    monitor.started(0.5)
+    assert len(notices) == 2  # …but again while it keeps happening
 
 
 def test_occasional_late_phrases_are_tolerated() -> None:
-    track = VoiceTrack(VoiceTrackOptions(voice_id="v1", sync_delay=5.0), catalog=CATALOG,
-                       audio=FakeAudio())
-    notices: list[str] = []
-    track._on_status = notices.append
+    monitor, notices, clock = _monitor()
     for lateness in [0.4] + [0.0] * 9 + [0.1] * 10 + [0.4, 0.0, 0.0, 0.0, 0.0]:
-        track._record_start(lateness)  # ≤20% late in every window of 10
+        clock.t += 40.0
+        monitor.started(lateness)  # at most 20% late in every window of 10
     assert notices == []
+
+
+def test_skipped_phrases_are_counted_in_the_notice() -> None:
+    monitor, notices, clock = _monitor(sync=False)
+    monitor.skipped()
+    assert notices == ["Voice is arriving late — skipped 1 late phrase(s) — slow "
+                       "connection or busy voice service"]
+    monitor.skipped()
+    monitor.skipped()
+    clock.t += 31.0
+    monitor.skipped()
+    assert "skipped 3 late phrase(s)" in notices[-1]
+    assert monitor.skipped_total == 4

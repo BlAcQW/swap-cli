@@ -64,6 +64,11 @@ class FakeStream:
     def callback(self) -> Any:
         return self.kwargs["callback"]
 
+    @property
+    def active(self) -> bool:
+        """Like sounddevice: running until stopped/aborted (tests may override)."""
+        return self.started and not self.aborted and not self.closed
+
     def start(self) -> None:
         self.started = True
 
@@ -159,6 +164,21 @@ class Player:
     def nonzero(self) -> np.ndarray:
         data = self.samples()
         return data[data != 0]
+
+
+def plateaus(values: list[int] | np.ndarray, min_run: int = 250) -> list[int]:
+    """The steady values a played stream holds, in order — each phrase's body,
+    ignoring the few ms faded in and out at its edges."""
+    out: list[int] = []
+    run_value, run = None, 0
+    for value in [*list(values), None]:
+        if value == run_value:
+            run += 1
+            continue
+        if run_value is not None and run >= min_run and (not out or out[-1] != run_value):
+            out.append(int(run_value))
+        run_value, run = value, 1
+    return out
 
 
 async def feed(stream: FakeStream, samples: np.ndarray, block: int = BLOCK) -> None:

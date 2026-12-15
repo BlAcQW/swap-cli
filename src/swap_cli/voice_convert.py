@@ -35,8 +35,11 @@ class Job:
     seq: int
     pcm: bytes
     due: float | None = None  # monotonic time its playback should start (sync mode)
+    spoken_at: float | None = None  # monotonic time its first sample was captured
+    duration: float = 0.0  # seconds of speech sent
     chunks: asyncio.Queue[Any] = field(default_factory=asyncio.Queue)
     sample_rate: int = 0
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
 class Converter:
@@ -63,18 +66,33 @@ class Converter:
         self._unknown_failures = 0
         self.stopped = False  # set once voice is stopping: no new jobs, no more notices
 
-    async def submit(self, seq: int, pcm: bytes, due: float | None) -> Job | None:
+    async def submit(
+        self,
+        seq: int,
+        pcm: bytes,
+        due: float | None,
+        *,
+        spoken_at: float | None = None,
+        duration: float = 0.0,
+    ) -> Job | None:
         """Wait for a free slot, then start converting. None if voice stopped
         while waiting."""
         await self._sem.acquire()
         if self.stopped:
             self._sem.release()
             return None
-        job = Job(seq, pcm, due)
-        task = asyncio.create_task(self._run(job))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        job = Job(seq, pcm, due, spoken_at, duration)
+        job.task = asyncio.create_task(self._run(job))
+        self._tasks.add(job.task)
+        job.task.add_done_callback(self._tasks.discard)
         return job
+
+    @staticmethod
+    def cancel(job: Job) -> None:
+        """Give up on a job (too late to be useful): frees its slot at once.
+        The server may still charge for it."""
+        if job.task is not None and not job.task.done():
+            job.task.cancel()
 
     async def cancel_all(self) -> None:
         for task in list(self._tasks):

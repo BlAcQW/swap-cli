@@ -27,6 +27,7 @@ from voice_fakes import (  # noqa: E402
     concat,
     decoded_pcm,
     feed,
+    plateaus,
     room,
     speech,
     wait_for,
@@ -39,6 +40,7 @@ from swap_cli.voice_track import VoiceTrack, VoiceTrackOptions  # noqa: E402
 from swap_cli.voice_wallet import VoiceWallet  # noqa: E402
 
 CATALOG = VoiceCatalog(voices=(VoiceOption("v1", "Aria"),), wallet=VoiceWallet(600))
+FADE = 192  # samples faded in and out at each phrase edge (8 ms at 24 kHz)
 FIRST = concat(room(1.0), speech(0.8), room(0.7))  # calibration + one phrase
 NEXT = concat(speech(0.6, freq=300), room(0.7))  # one more phrase
 
@@ -60,6 +62,9 @@ class Session:
         options = {"voice_id": "v1", "microphone_device": 2, "output_device": 7, **opts}
         self.track = VoiceTrack(VoiceTrackOptions(**options), catalog=catalog,
                                 client=self.client, audio=self.audio)
+        # A fake mic only produces audio while a test speaks; don't let the
+        # dead-device watchdog mistake the pauses for an unplugged mic.
+        self.track.mic_stall_s = self.track.output_stall_s = 60.0
         self.statuses: list[str] = []
         self.wallets: list[VoiceWallet] = []
         self.player: Player | None = None
@@ -96,8 +101,11 @@ async def test_only_converted_audio_is_played_never_the_real_voice() -> None:
     s = await Session(VoiceServer([Reply(value=1000, samples=4800)])).start()
     try:
         await s.say(FIRST)
-        await wait_for(lambda: len(s.played()) >= 4800)
-        assert set(s.played()) == {1000}  # the mic's ±8000 tone never reaches the output
+        await wait_for(lambda: s.played().count(1000) >= 4800 - 2 * FADE)
+        played = s.played()
+        # Only converted audio (1000, faded in/out at the edges) — the mic's
+        # ±8000 tone never reaches the output.
+        assert plateaus(played) == [1000] and all(0 < v <= 1000 for v in played)
         pcm = decoded_pcm(s.server.convert_requests[0])
         assert np.abs(pcm).max() > 7000  # …but it is what was sent for conversion
         assert 0.8 <= len(pcm) / 16_000 <= 1.15
@@ -118,9 +126,8 @@ async def test_phrases_play_in_spoken_order_even_if_replies_arrive_out_of_order(
         await asyncio.sleep(0.05)
         assert s.played() == []  # phrase 2 is ready but waits for phrase 1
         gate.set()
-        await wait_for(lambda: len(s.played()) >= 4800)
-        played = s.played()
-        assert played == [111] * 2400 + [222] * 2400
+        await wait_for(lambda: plateaus(s.played()) == [111, 222])
+        assert s.played().count(222) >= 2400 - 2 * FADE
     finally:
         await s.close()
 
@@ -138,9 +145,8 @@ async def test_at_most_two_conversions_in_flight() -> None:
         await wait_for(lambda: len(server.convert_requests) == 3)
         gates[1].set()
         gates[2].set()
-        await wait_for(lambda: len(s.played()) >= 3 * 2400)
+        await wait_for(lambda: plateaus(s.played()) == [1, 2, 3])
         assert server.max_active <= 2
-        assert s.played() == [1] * 2400 + [2] * 2400 + [3] * 2400
     finally:
         await s.close()
 
@@ -194,8 +200,9 @@ async def test_transient_failures_skip_the_phrase_and_carry_on(reply: Reply) -> 
         await s.say(FIRST)
         await wait_for(lambda: any("skipped a phrase" in m for m in s.statuses))
         await s.say(NEXT)
-        await wait_for(lambda: len(s.played()) >= 2400)
-        assert set(s.played()) == {333}  # the failed phrase was dropped, never played raw
+        await wait_for(lambda: s.played().count(333) >= 2400 - 2 * FADE)
+        # The failed phrase was dropped, never played raw.
+        assert plateaus(s.played()) == [333] and max(s.played()) == 333
         assert not s.track.finished and s.track.stop_code is None
     finally:
         await s.close()
@@ -260,7 +267,7 @@ async def test_running_out_of_minutes_plays_the_last_phrase_then_stops() -> None
     try:
         await s.say(FIRST)
         await wait_for(lambda: s.track.finished, timeout=5)
-        assert set(s.played()) == {444} and len(s.played()) == 2400
+        assert plateaus(s.played()) == [444] and 2400 - 2 * FADE <= len(s.played()) <= 2400
         assert s.track.stop_code == "insufficient_voice_credit"
         assert any("redeem a voice voucher" in m for m in s.statuses)
     finally:
@@ -301,7 +308,7 @@ async def test_the_catalog_is_fetched_when_not_given() -> None:
     s = await Session(server, catalog=None).start()
     try:
         await s.say(FIRST)
-        await wait_for(lambda: len(s.played()) >= 2400)
+        await wait_for(lambda: s.played().count(55) >= 2400 - 2 * FADE)
         assert s.wallets[0].seconds == 99
     finally:
         await s.close()
@@ -347,9 +354,10 @@ async def test_output_that_refuses_24k_gets_resampled_audio() -> None:
     try:
         assert audio.output.samplerate == 48_000
         await s.say(FIRST)
-        await wait_for(lambda: len(s.played()) >= 4790)
+        await wait_for(lambda: s.played().count(500) >= 4790 - 4 * FADE)
         await asyncio.sleep(0.05)
-        assert 4790 <= len(s.played()) <= 4802  # twice the samples at twice the rate
+        # Twice the samples at twice the rate (minus the faded edges).
+        assert 4790 - 4 * FADE <= len(s.played()) <= 4802
     finally:
         await s.close()
 
@@ -360,7 +368,7 @@ async def test_stereo_only_output_and_stereo_microphone() -> None:
     try:
         assert audio.output.channels == 2 and audio.input.channels == 2
         await s.say(FIRST)
-        await wait_for(lambda: len(s.played()) >= 2400)
+        await wait_for(lambda: s.played().count(9) >= 2000)
         stereo = np.frombuffer(bytes(s.player.played), dtype="<i2").reshape(-1, 2)  # type: ignore[union-attr]
         assert (stereo[:, 0] == stereo[:, 1]).all()
     finally:
@@ -392,7 +400,7 @@ async def test_test_mode_converts_one_phrase_plays_it_and_finishes() -> None:
         await s.say(FIRST, NEXT)
         await asyncio.wait_for(s.track.wait(), timeout=5)
         assert len(server.convert_requests) == 1
-        assert set(s.played()) == {77}
+        assert plateaus(s.played()) == [77]
         assert s.track.stop_code is None
         assert s.audio.output.kwargs["device"] is None  # the speakers
         assert any("converting" in m for m in s.statuses)

@@ -352,3 +352,17 @@ def test_credits_error_keeps_status_and_details() -> None:
                                details={"required": 3, "available": 0})
     assert err.status == 402 and err.details == {"required": 3, "available": 0}
     assert credits.CreditsError("x").status is None
+
+
+@pytest.mark.parametrize("header", ["1000000", "4000", "inf", "abc", "0"])
+async def test_an_absurd_sample_rate_header_falls_back_to_the_catalog_rate(header: str) -> None:
+    """Review #9: an out-of-range X-Voice-Sample-Rate must never reach the resampler."""
+    server = VoiceServer([Reply(headers={"x-voice-sample-rate": header})])
+    stream, _ = await _convert(server, default_rate=22050)
+    assert stream.sample_rate == 22050
+
+
+async def test_a_sensible_sample_rate_header_is_used() -> None:
+    server = VoiceServer([Reply(rate=44100)])
+    stream, _ = await _convert(server)
+    assert stream.sample_rate == 44100

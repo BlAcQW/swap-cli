@@ -4,16 +4,12 @@
         ─► conversions (≤2 in flight, each streamed back)
         ─► playback strictly in phrase order ─► OutputBuffer ─► output device
 
-Rules that shape it:
-
-* The caller's real voice is never played: the output only carries converted
-  audio and is silent otherwise. A failed phrase is dropped with a notice.
-* Voice problems never end the video session: this runs as its own task, every
-  failure is caught here and surfaced through the status callback.
-* A phrase that can't be sent promptly is skipped, not queued forever.
-* Sync mode (alongside video): each phrase starts exactly `sync_delay` seconds
-  after it was spoken and the call's video is held back as much (video_delay.py),
-  so lips and voice line up. Phrases are kept short; a late one plays at once.
+* The caller's real voice is never played: the output carries only converted
+  audio, silence otherwise. A failed or too-late phrase is dropped with a notice.
+* Voice problems never end the video session: this runs as its own task and
+  reports every failure through the status callback; a dead device stops voice.
+* Sync mode: each phrase starts `sync_delay` s after it was spoken while the
+  call's video is held back as much (video_delay.py), so lips and voice match.
 """
 
 from __future__ import annotations
@@ -21,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -31,23 +26,21 @@ import numpy as np
 from . import voice_client
 from .credits import CreditsError
 from .license import explain
-from .voice_audio import LinearResampler, OutputBuffer, load_sounddevice
+from .voice_audio import OutputBuffer, load_sounddevice
 from .voice_client import VoiceCatalog
-from .voice_convert import END, Converter, Job
+from .voice_convert import Converter, Job
 from .voice_devices import VoiceDevices
 from .voice_phrases import Phrase, PhraseSegmenter, SegmenterConfig, sync_config
+from .voice_playback import Playback
 from .voice_wallet import VoiceWallet
 
 MAX_WAITING_PHRASES = 2
 MIC_QUEUE_BLOCKS = 500  # plenty of mic audio if the loop ever stalls
 DRAIN_GRACE_S = 1.0
 DRAIN_POLL_S = 0.05
-# Sync mode: a phrase starting more than this after its slot counts as late;
-# if over 20% of the last 10 (at least 5) were late, say so once.
-LATE_TOLERANCE_S = 0.15
-LATE_WINDOW = 10
-LATE_MIN_SAMPLES = 5
-LATE_SHARE = 0.2
+MIC_STALL_S = 2.0  # no microphone audio for this long = the mic is gone
+OUTPUT_STALL_S = 1.0  # output device not asking for audio for this long = gone
+MAX_FILL_S = 10.0  # most silence inserted for lost microphone audio in one go
 
 
 def _ignore(*_args: Any) -> None:
@@ -98,16 +91,22 @@ class VoiceTrack:
         self._cleaned = False
         self._queued = 0
         self._converter: Converter | None = None
-        # Mic blocks with the monotonic time their last sample was captured.
-        self._mic_q: asyncio.Queue[tuple[np.ndarray, float] | None] = asyncio.Queue(
+        # Mic blocks: (samples, monotonic time the last one was captured,
+        # samples lost just before it — replaced by silence to keep time true).
+        self._mic_q: asyncio.Queue[tuple[np.ndarray, float, int] | None] = asyncio.Queue(
             maxsize=MIC_QUEUE_BLOCKS
         )
         self._phrase_q: asyncio.Queue[tuple[Phrase, float | None] | None] = asyncio.Queue()
-        self._starts: deque[bool] = deque(maxlen=LATE_WINDOW)
-        self._late_warned = False
         self._jobs_q: asyncio.Queue[Job | None] = asyncio.Queue()
         self._buffer = OutputBuffer()
         self._devices: VoiceDevices | None = None
+        self._playback: Playback | None = None
+        self._running = False
+        self._in_rate = 16_000
+        self._lost = 0
+        self._last_captured: float | None = None
+        self.mic_stall_s = MIC_STALL_S
+        self.output_stall_s = OUTPUT_STALL_S
 
     # ── public ────────────────────────────────────────────────────────
 
@@ -118,6 +117,11 @@ class VoiceTrack:
     @property
     def finished(self) -> bool:
         return self._done.is_set()
+
+    @property
+    def running(self) -> bool:
+        """Devices open and converting — what the video delay waits for."""
+        return self._running and not self._halted and not self._done.is_set()
 
     @property
     def is_test(self) -> bool:
@@ -192,15 +196,20 @@ class VoiceTrack:
         return catalog
 
     async def _pipeline(self, catalog: VoiceCatalog) -> None:
+        assert self._loop is not None
+        self._playback = Playback(
+            self._buffer, self._jobs_q, sync=self.sync_delay is not None,
+            notify=self._notify, cancel=Converter.cancel, test_mode=self.is_test,
+        )
         if self.sync_delay is not None:
-            self._buffer.on_start = self._phrase_started
+            self._buffer.on_start = self._playback.on_start_from_audio_thread(self._loop)
+        self._in_rate = catalog.input_sample_rate
         self._devices = VoiceDevices(
             self._audio or load_sounddevice(),
             microphone=self.opts.microphone_device,
             output=self.opts.output_device,
             buffer=self._buffer,
         )
-        assert self._loop is not None
         self._devices.open(
             input_rate=catalog.input_sample_rate,
             output_rate=catalog.output_sample_rate,
@@ -216,6 +225,7 @@ class VoiceTrack:
             seg_config = sync_config(seg_config)
         segmenter = PhraseSegmenter(seg_config)
         self._devices.start()
+        self._running = True
         if self.is_test:
             self._notify("Voice test: say a sentence, then pause (uses voice minutes)…")
         elif self.sync_delay is not None:
@@ -225,22 +235,35 @@ class VoiceTrack:
         workers = [
             asyncio.create_task(self._capture_loop(segmenter)),
             asyncio.create_task(self._dispatch_loop(catalog)),
+            asyncio.create_task(self._devices.watch(
+                self._device_lost, mic_stall_s=self.mic_stall_s,
+                output_stall_s=self.output_stall_s,
+            )),
         ]
         try:
-            await self._playback_loop()
+            await self._playback.run()
             await self._wait_for_output_drain()
         finally:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
 
-    def _on_mic_block(self, samples: np.ndarray, captured: float) -> None:
-        """Event loop: a mono block at the input rate, captured until `captured`."""
+    def _on_mic_block(self, samples: np.ndarray, captured: float, overflow: bool = False) -> None:
+        """Event loop: a mono block at the input rate, captured until `captured`.
+        Audio lost on the way (PortAudio overflow, our queue overflowing) is
+        counted so silence can stand in for it and sample time stays true."""
         if self._draining:
             return
+        if overflow and self._last_captured is not None:
+            gap = round((captured - self._last_captured) * self._in_rate) - samples.size
+            self._lost += max(0, gap)
+        self._last_captured = captured
         if self._mic_q.full():  # the loop fell behind: lose the oldest audio
-            self._mic_q.get_nowait()
-        self._mic_q.put_nowait((samples, captured))
+            dropped = self._mic_q.get_nowait()
+            if dropped is not None:
+                self._lost += dropped[0].size + dropped[2]
+        self._mic_q.put_nowait((samples, captured, self._lost))
+        self._lost = 0
 
     # ── capture → dispatch → playback ─────────────────────────────────
 
@@ -251,14 +274,17 @@ class VoiceTrack:
                 item = await self._mic_q.get()
                 if item is None:
                     break
-                block, captured = item
-                for phrase in segmenter.push(block):
-                    # The newest block ended at `captured`; count back to the
-                    # phrase's first sample (pre-roll included).
-                    behind = (segmenter.samples_seen - phrase.start_sample) / rate
-                    self._queue_phrase(phrase, captured - behind)
-                    if self._draining:
-                        break
+                block, captured, lost = item
+                parts = [(block, captured)]
+                if lost:  # silence in place of lost audio, ending where the block starts
+                    fill = np.zeros(min(lost, int(MAX_FILL_S * rate)), np.int16)
+                    parts.insert(0, (fill, captured - block.size / rate))
+                for part, ends_at in parts:
+                    for phrase in segmenter.push(part):
+                        # This part ended at `ends_at`; count back to the
+                        # phrase's first sample (pre-roll included).
+                        behind = (segmenter.samples_seen - phrase.start_sample) / rate
+                        self._queue_phrase(phrase, ends_at - behind)
         finally:
             self._phrase_q.put_nowait(None)
 
@@ -290,7 +316,10 @@ class VoiceTrack:
                 due = None
                 if self.sync_delay is not None and spoken_at is not None:
                     due = spoken_at + self.sync_delay
-                job = await self._converter.submit(seq + 1, phrase.to_bytes(), due)
+                job = await self._converter.submit(
+                    seq + 1, phrase.to_bytes(), due,
+                    spoken_at=spoken_at, duration=phrase.duration,
+                )
                 if job is None:
                     continue  # voice stopped while this phrase waited
                 seq += 1
@@ -300,50 +329,21 @@ class VoiceTrack:
         finally:
             self._jobs_q.put_nowait(None)
 
-    async def _playback_loop(self) -> None:
-        while True:
-            job = await self._jobs_q.get()
-            if job is None:
-                return
-            resampler: LinearResampler | None = None
-            first = True
-            while (item := await job.chunks.get()) is not END:
-                samples = np.frombuffer(item, dtype="<i2")
-                rate = job.sample_rate or self._buffer.rate
-                if rate != self._buffer.rate:
-                    resampler = resampler or LinearResampler(rate, self._buffer.rate)
-                    samples = resampler.process(samples)
-                # Only the phrase's first audio is scheduled; the rest follows on.
-                self._buffer.write(samples, job.due if first else None)
-                if first and self.is_test:
-                    self._notify("Voice test: playing it back…")
-                first = False
-
     async def _wait_for_output_drain(self) -> None:
-        if self._devices is None:
+        if self._devices is None or self.stop_code == "audio_device_lost":
             return
         deadline = self._buffer.finish_time() + DRAIN_GRACE_S  # includes scheduled starts
         while self._buffer.pending > 0 and time.monotonic() < deadline:
             await asyncio.sleep(DRAIN_POLL_S)
         await asyncio.sleep(0.2)  # let the device play its last block
 
-    def _phrase_started(self, lateness: float) -> None:
-        """Audio thread: a scheduled phrase began playing `lateness` s late."""
-        loop = self._loop
-        if loop is not None:
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._record_start, lateness)
-
-    def _record_start(self, lateness: float) -> None:
-        self._starts.append(lateness > LATE_TOLERANCE_S)
-        if self._late_warned or len(self._starts) < LATE_MIN_SAMPLES:
-            return
-        if sum(self._starts) / len(self._starts) > LATE_SHARE:
-            self._late_warned = True
-            self._notify(
-                "Voice is arriving late for the video — increase the sync delay "
-                "(e.g. `swap gui --voice-sync-delay 7`)"
-            )
+    def _device_lost(self, problem: str) -> None:
+        """A device died: stop, rather than convert (and charge) unheard phrases."""
+        if problem == "output":
+            self._buffer.clear()
+        device = "voice output device" if problem == "output" else "microphone"
+        self._halt("audio_device_lost", f"Voice off — the {device} stopped working "
+                   "(unplugged?). Check it in your sound settings, then start again")
 
     # ── state ─────────────────────────────────────────────────────────
 

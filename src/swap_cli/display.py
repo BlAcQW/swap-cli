@@ -78,6 +78,13 @@ class Display:
         # None or 0 = frames go out exactly as before.
         self._video_delay = video_delay
         self._delay_line: Any = None
+        # Frames go to the virtual camera from a worker thread (vcam_worker.py)
+        # so driver calls, frame pacing and delay-line encoding never block the
+        # session's event loop (the voice changer shares it). Created on the
+        # first frame; never at all when the virtual camera is off.
+        self._vcam_worker: Any = None
+        self._vcam_queue = 3
+        self._clock = time.monotonic
         self._writer: cv2.VideoWriter | None = None
         # pyvirtualcam.Camera — lazy-init on first frame so we know the
         # actual width/height from Decart's stream rather than guessing.
@@ -98,6 +105,10 @@ class Display:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+        if self._vcam_worker is not None:  # finish sending, then close the driver
+            with suppress(Exception):
+                await asyncio.to_thread(self._vcam_worker.close)
+            self._vcam_worker = None
         if self._writer is not None:
             self._writer.release()
         if self._vcam is not None:
@@ -158,14 +169,13 @@ class Display:
                 # driver so Zoom/Meet/Discord pick it up as a real camera.
                 # pyvirtualcam expects RGB.
                 if self._virtual_camera:
-                    self._maybe_init_vcam(bgr.shape, fps_guess=20)
-                    out = self._delayed_for_vcam(bgr) if self._vcam is not None else None
-                    if out is not None:
-                        try:
-                            self._send_to_vcam(out)
-                        except Exception as err:  # noqa: BLE001
-                            print(f"[display] vcam send error: {err}", flush=True)
-                            # Don't tear the driver down on a single bad frame.
+                    if self._vcam_worker is None:
+                        from .vcam_worker import VcamWorker
+
+                        self._vcam_worker = VcamWorker(
+                            self._vcam_frame, max_queue=self._vcam_queue
+                        )
+                    self._vcam_worker.submit(bgr, self._clock(), self._video_hold())
                 if not self._show_window:
                     # macOS GUI: the main thread owns the cv2 window (pumped via
                     # latest_frame()) and the W/Q keys. Yield if we're not pacing
@@ -294,16 +304,30 @@ class Display:
         except Exception:  # a broken hook must not kill the stream
             return 0.0
 
-    def _delayed_for_vcam(self, bgr: np.ndarray) -> np.ndarray | None:
-        """The frame the virtual camera should show now (None = nothing new)."""
-        hold = self._video_hold()
+    def _vcam_frame(self, bgr: np.ndarray, arrived: float, hold: float) -> None:
+        """Worker thread: one frame to the virtual camera (after the delay line)."""
+        self._maybe_init_vcam(bgr.shape, fps_guess=20)
+        if self._vcam is None:
+            return
+        out = self._delayed_for_vcam(bgr, arrived, hold)
+        if out is not None:
+            # Errors are logged by the worker; one bad frame doesn't tear the
+            # driver down.
+            self._send_to_vcam(out)
+
+    def _delayed_for_vcam(
+        self, bgr: np.ndarray, arrived: float | None = None, hold: float | None = None
+    ) -> np.ndarray | None:
+        """The frame the virtual camera should show now (None = nothing new).
+        `arrived` is when the frame reached us; the hold is measured from it."""
+        hold = self._video_hold() if hold is None else hold
         if hold <= 0 and self._delay_line is None:
             return bgr  # no sync: exactly the old path, no encoding
         if self._delay_line is None:
             from .video_delay import FrameDelayLine
 
             self._delay_line = FrameDelayLine()
-        return self._delay_line.push(bgr, hold)
+        return self._delay_line.push(bgr, hold, now=arrived)
 
     def _maybe_init_writer(self, shape: tuple[int, ...], fps_guess: int) -> None:
         if self._record_path is None or self._writer is not None:

@@ -38,6 +38,7 @@ DEFAULT_MAX_PHRASE_S = 15.0
 DEFAULT_MIN_PHRASE_S = 0.3
 DEFAULT_INPUT_RATE = 16_000
 DEFAULT_OUTPUT_RATE = 24_000
+MIN_RATE, MAX_RATE = 8_000, 48_000  # any sample rate outside this is a bad header
 
 
 @dataclass(frozen=True)
@@ -105,9 +106,9 @@ def parse_catalog(data: dict[str, Any]) -> VoiceCatalog:
         max_phrase_seconds=max_s,
         min_phrase_seconds=min_s,
         input_sample_rate=int(_number(data.get("inputSampleRate"), DEFAULT_INPUT_RATE,
-                                      8_000, 48_000)),
+                                      MIN_RATE, MAX_RATE)),
         output_sample_rate=int(_number(data.get("outputSampleRate"), DEFAULT_OUTPUT_RATE,
-                                       8_000, 48_000)),
+                                       MIN_RATE, MAX_RATE)),
     )
 
 
@@ -193,9 +194,11 @@ async def convert_phrase(
                 error = _error_from_body(200, raw)
                 raise error if error.code != "http_200" else CreditsError("server_error")
             charged = response.headers.get("x-voice-charged-seconds")
+            rate = to_seconds(response.headers.get("x-voice-sample-rate"))
+            if not MIN_RATE <= rate <= MAX_RATE:  # missing or absurd: the catalog's rate
+                rate = default_rate
             yield PhraseStream(
-                sample_rate=to_seconds(response.headers.get("x-voice-sample-rate"))
-                or default_rate,
+                sample_rate=rate,
                 charged_seconds=to_seconds(charged) if charged else None,
                 wallet=wallet_from_headers(response.headers),
                 _response=response,

@@ -87,7 +87,7 @@ def to_seconds(value: Any) -> int:
     rather than crashing the balance display."""
     try:
         return max(0, int(float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: "inf"
         return 0
 
 
