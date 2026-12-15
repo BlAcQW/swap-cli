@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   normally, and the call hears that voice. Each phrase is changed on our server
   and played into your virtual audio cable a moment after you finish speaking.
   No graphics card, no big download, no voice files to manage.
+- **Voice library with free samples.** Every customer can pick from a library of
+  ready-made voices and press ▶ Listen (or `swap voices listen NAME`) to hear a
+  free sample first; a custom voice made just for you can still be requested.
 - **Voice minutes.** Voice now has its own prepaid balance, separate from your
   video credit. Each phrase is charged for its real length; a phrase that fails is
   not charged. Voice minutes expire 30 days after your last voice voucher, and

@@ -99,6 +99,8 @@ _REASON_TEXT = {
         "the voice service is unavailable right now — try again later, "
         "or contact support if it keeps happening"
     ),
+    "no_preview": "this voice has no sample to play",
+    "preview_too_large": "the voice sample is too large to play",
     "network": "couldn't reach the server — check your internet connection",
     "timeout": "the server took too long to answer — that phrase was skipped",
 }

@@ -41,21 +41,76 @@ def _load_catalog() -> voice_client.VoiceCatalog:
 
 @voices_app.command("list")
 def voices_list() -> None:
-    """Show the voices assigned to your licence and your voice minutes."""
+    """Show your own voices, the voice library, and your voice minutes."""
     catalog = _load_catalog()
     console.print(catalog.wallet.label())
     if not catalog.voices:
         console.print(f"[yellow]{_sentence(license.explain('no_voices_assigned'))}.[/yellow]")
         return
-    table = Table(title="Your voices", show_header=False, box=None)
-    table.add_column("name")
-    for option in catalog.voices:
-        table.add_row(option.name)
-    console.print(table)
+    own = [v for v in catalog.voices if not v.is_library]
+    library = [v for v in catalog.voices if v.is_library]
+    if own:
+        console.print("\n[bold]Your voices[/bold] [dim](made just for you)[/dim]")
+        table = Table(show_header=False, box=None)
+        table.add_column("name", style="bold")
+        for option in own:
+            table.add_row(f"★ {option.name}")
+        console.print(table)
+    if library:
+        console.print("\n[bold]Library[/bold] [dim](▶ = free sample)[/dim]")
+        table = Table(show_header=False, box=None)
+        table.add_column("name", style="bold")
+        table.add_column("description")
+        table.add_column("sample", style="dim")
+        for option in library:
+            table.add_row(option.name, option.description, "▶" if option.preview else "")
+        console.print(table)
     console.print(
-        "[dim]Use one with [bold]swap voice --voice NAME[/bold], or pick it in "
-        "[bold]swap gui[/bold]. Every phrase spends voice minutes.[/dim]"
+        "[dim]Hear a library voice for free: [bold]swap voices listen NAME[/bold]. "
+        "Use one with [bold]swap voice --voice NAME[/bold], or pick it in "
+        "[bold]swap gui[/bold]. Every changed phrase spends voice minutes.\n"
+        "Like none of them? Ask support for a custom voice made just for you.[/dim]"
     )
+
+
+@voices_app.command("listen")
+def voices_listen(
+    name: Annotated[str, typer.Argument(help="Library voice name (see `swap voices list`).")],
+) -> None:
+    """Play a library voice's free sample on your speakers (no voice minutes)."""
+    from . import voice_preview
+
+    catalog = _load_catalog()
+    chosen = catalog.find(name)
+    if chosen is None:
+        names = ", ".join(v.name for v in catalog.voices) or "none yet"
+        err_console.print(f"[red]No voice called '{name}'.[/red] Voices: {names}.")
+        raise typer.Exit(1)
+    if not chosen.is_library:
+        err_console.print(
+            f"[yellow]{chosen.name} is your own voice — it has no sample.[/yellow] "
+            "Hear it with Test voice in [bold]swap gui[/bold]."
+        )
+        raise typer.Exit(1)
+    if not chosen.preview:
+        err_console.print(f"[yellow]{chosen.name} has no sample to play.[/yellow]")
+        raise typer.Exit(1)
+    try:
+        data = asyncio.run(voice_preview.load_preview(chosen.voice_id))
+        pcm, rate = voice_preview.decode_mp3(data)
+        player = voice_preview.PreviewPlayer()
+        about = chosen.description or "sample"
+        console.print(f"▶ {chosen.name} — {about} [dim](Ctrl+C to stop)[/dim]")
+        player.play(pcm, rate)
+    except (credits.CreditsError, voice_preview.PreviewError, RuntimeError) as err:
+        err_console.print(f"[red]Couldn't play the sample: {err}[/red]")
+        raise typer.Exit(1) from err
+    try:
+        player.wait(timeout=len(pcm) / rate + 5)
+    except KeyboardInterrupt:
+        console.print("[dim]stopped.[/dim]")
+    finally:
+        player.stop()
 
 
 @voices_app.command("devices")

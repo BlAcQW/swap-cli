@@ -271,9 +271,11 @@ Press **Q** in the preview window or **Ctrl-C** in the terminal to stop.
 
 ## Voice changer (optional)
 
-Speak normally and the other side of the call hears one of the voices assigned
-to your licence. Voices are set up for you by support — there's no cloning in
-the app. Each phrase you say is sent to our server, changed, and played into a
+Speak normally and the other side of the call hears the voice you picked: one
+from the shared **voice library** (press **▶ Listen**, or
+`swap voices listen NAME`, to hear a free sample first), or a custom voice that
+support makes just for your licence — there's no cloning in the app. Each
+phrase you say is sent to our server, changed, and played into a
 **virtual audio cable** (VB-Cable on Windows, BlackHole on macOS); pick that
 cable as the microphone in Zoom / Meet / Discord.
 
@@ -354,7 +356,8 @@ Your fal/Decart dashboard shows the running tally. We're never in that loop.
 | `swap run` | Start a realtime session from the terminal |
 | `swap balance` | Show video credit and voice minutes |
 | `swap redeem CODE` | Redeem a video or voice voucher |
-| `swap voices list` | Voices assigned to your licence + voice minutes |
+| `swap voices list` | Your own voices, the voice library, and voice minutes |
+| `swap voices listen NAME` | Play a library voice's free sample on your speakers |
 | `swap voices devices` | Microphones and outputs (find your virtual cable) |
 | `swap voice --voice NAME` | Voice changer only, from the terminal |
 | `swap version` | Print version |

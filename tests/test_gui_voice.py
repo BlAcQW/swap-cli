@@ -35,17 +35,18 @@ BO = VoiceOption("v2", "Bo")
 CATALOG = VoiceCatalog(voices=(ARIA, BO), wallet=VoiceWallet(600))
 
 
-def test_labels_are_names_and_repeats_stay_pickable() -> None:
+def test_labels_mark_own_voices_and_repeats_stay_pickable() -> None:
     twin = VoiceOption("v3", "Aria")
     labels = gui_voice.voice_labels(VoiceCatalog(voices=(ARIA, BO, twin), wallet=VoiceWallet(1)))
-    assert list(labels) == ["Aria", "Bo", "Aria (2)"]
-    assert labels["Aria (2)"] is twin
+    assert list(labels) == ["★ Aria (your voice)", "★ Bo (your voice)",
+                            "★ Aria (your voice) (2)"]
+    assert labels["★ Aria (your voice) (2)"] is twin
 
 
 def test_default_label_remembers_the_last_voice_if_still_assigned() -> None:
     labels = gui_voice.voice_labels(CATALOG)
-    assert gui_voice.default_label(labels, "v2") == "Bo"
-    assert gui_voice.default_label(labels, "rvc-old-voice") == "Aria"
+    assert gui_voice.default_label(labels, "v2") == "★ Bo (your voice)"
+    assert gui_voice.default_label(labels, "rvc-old-voice") == "★ Aria (your voice)"
     assert gui_voice.default_label({}, "v1") is None
 
 
@@ -99,3 +100,13 @@ def test_sync_note_and_offset_wording() -> None:
     assert gui_voice_sync.offset_text(0.0) == "Lip-sync fine-tune: none"
     assert gui_voice_sync.offset_text(0.3) == "Lip-sync fine-tune: video 0.3 s later"
     assert gui_voice_sync.offset_text(-1.2) == "Lip-sync fine-tune: video 1.2 s earlier"
+
+
+def test_a_library_only_list_does_not_send_people_to_support() -> None:
+    """With nothing assigned to the licence the list still holds the library:
+    'contact support' only shows when the whole list is empty."""
+    roger = VoiceOption("lib-roger", "Roger", "library", "American · male", True)
+    library_only = VoiceCatalog(voices=(roger,), wallet=VoiceWallet(600))
+    assert gui_voice.blocked_reason(library_only, roger) is None
+    empty = VoiceCatalog(voices=(), wallet=VoiceWallet(600))
+    assert "contact support" in gui_voice.blocked_reason(empty, None)  # type: ignore[operator]

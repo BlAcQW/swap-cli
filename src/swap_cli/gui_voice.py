@@ -1,10 +1,10 @@
 """Voice changer section of the main window, plus helpers the voice-only
 window shares.
 
-The voices come from the server (the operator assigns them to the licence);
-the customer only picks one by name. The panel also shows the voice minutes
-and offers "Test voice", which records one phrase and plays it back converted
-through the speakers — it spends voice minutes like any other phrase.
+The voices come from the server: the licence's own custom voices first, then
+the shared library (each with a free ▶ Listen sample). The panel also shows the
+voice minutes and offers "Test voice", which records one phrase and plays it
+back converted through the speakers — it spends voice minutes like any phrase.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import customtkinter as ctk
 
 from . import config
 from .license import explain
+from .voice_choices import CUSTOM_VOICE_HINT, default_label, voice_labels
 from .voice_client import VoiceCatalog, VoiceOption
 from .voice_wallet import VoiceWallet
 
@@ -30,28 +31,6 @@ TEST_HINT = (
 )
 
 # ── pure helpers (unit-tested) ────────────────────────────────────────────
-
-
-def voice_labels(catalog: VoiceCatalog) -> dict[str, VoiceOption]:
-    """Dropdown label → voice. Names are what people see; a repeated name gets
-    a number so both stay pickable."""
-    labels: dict[str, VoiceOption] = {}
-    for option in catalog.voices:
-        label = option.name or option.voice_id
-        n = 2
-        while label in labels:
-            label = f"{option.name} ({n})"
-            n += 1
-        labels[label] = option
-    return labels
-
-
-def default_label(labels: dict[str, VoiceOption], last_voice_id: str | None) -> str | None:
-    """The remembered voice if it's still assigned, else the first one."""
-    for label, option in labels.items():
-        if option.voice_id == last_voice_id:
-            return label
-    return next(iter(labels), None)
 
 
 def wallet_colour(wallet: VoiceWallet | None) -> str:
@@ -153,9 +132,16 @@ class VoicePanel:
             command=lambda _v=None: self._remember_choice(),
         )
         self._dropdown.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        from .gui_voice_listen import ListenControl
+
+        self._listen = ListenControl(pick, self._expanded, schedule=self._schedule,
+                                     set_status=self._set_status)
+        self._listen.button.grid(row=0, column=1, padx=(0, 8))
         self._refresh_btn = ctk.CTkButton(pick, text="↻", width=36, height=30,
                                           command=self.refresh)
-        self._refresh_btn.grid(row=0, column=1)
+        self._refresh_btn.grid(row=0, column=2)
+        ctk.CTkLabel(self._expanded, text=CUSTOM_VOICE_HINT, anchor="w", wraplength=460,
+                     text_color="#6b7280", font=ctk.CTkFont(size=10)).pack(fill="x")
 
         self._wallet_label = ctk.CTkLabel(self._expanded, text="", anchor="w",
                                           font=ctk.CTkFont(size=11))
@@ -203,6 +189,8 @@ class VoicePanel:
 
     def _set_enabled(self, enabled: bool) -> None:
         config.update(voice_enabled=enabled)
+        if not enabled:
+            self._listen.stop()
         self._show(enabled)
         self._set_status("Voice: on — pick a voice." if enabled else "Voice: off.")
         if enabled:
@@ -230,6 +218,7 @@ class VoicePanel:
     def _apply_error(self, message: str) -> None:
         self._dropdown.configure(values=[])
         self._voice_var.set("(couldn't load voices)")
+        self._listen.set_voice(None)
         self._wallet_label.configure(text=f"Voice unavailable: {message}", text_color="#ef4444")
 
     def _apply_catalog(self, catalog: VoiceCatalog) -> None:
@@ -243,10 +232,12 @@ class VoicePanel:
             self._dropdown.configure(values=list(self._labels))
             chosen = default_label(self._labels, config.load().last_voice_id)
             self._voice_var.set(chosen or NO_VOICES)
+        self._listen.set_voice(self.selected_voice())
         self.show_wallet(catalog.wallet)
 
     def _remember_choice(self) -> None:
         voice = self.selected_voice()
+        self._listen.set_voice(voice)
         if voice is not None and voice.voice_id != config.load().last_voice_id:
             config.update(last_voice_id=voice.voice_id)
 
@@ -288,6 +279,7 @@ class VoicePanel:
             widget.configure(state=state)
         self._dropdown.configure(state="disabled" if running else "readonly")
         self.sync.set_session_running(running)
+        self._listen.set_busy(running)  # the call's mic would pick the sample up
 
     # ── test voice ────────────────────────────────────────────────────
 
@@ -371,4 +363,5 @@ class VoicePanel:
         )
         self._disable_btn.configure(state="disabled" if testing else "normal")
         self._dropdown.configure(state="disabled" if testing else "readonly")
+        self._listen.set_busy(testing)  # the test's mic would pick the sample up
         self._on_testing(testing)

@@ -289,3 +289,106 @@ def test_gui_without_sync_flags_changes_nothing(no_window) -> None:  # type: ign
     cfg = config.load()
     assert cfg.voice_sync is False and cfg.voice_sync_delay == 6.0
     assert no_window == [True]
+
+
+# ── the voice library ─────────────────────────────────────────────────────
+
+LIBRARY = VoiceCatalog(
+    voices=(
+        VoiceOption("own-ama", "Ama"),
+        VoiceOption("lib-roger", "Roger", "library",
+                    "American · male · middle-aged · Laid-back, casual", True),
+        VoiceOption("lib-sarah", "Sarah", "library", "British · female", False),
+    ),
+    wallet=VoiceWallet(0),
+)
+
+
+def test_voices_list_shows_own_voices_then_the_library(monkeypatch) -> None:
+    _catalog(monkeypatch, LIBRARY)
+    result = _run("voices", "list")
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert out.index("Your voices") < out.index("★ Ama") < out.index("Library")
+    assert out.index("Library") < out.index("Roger") < out.index("Sarah")
+    assert "American · male · middle-aged · Laid-back, casual" in out
+    assert "swap voices listen" in out and "custom voice" in out
+
+
+def test_voices_list_without_own_voices_shows_only_the_library(monkeypatch) -> None:
+    _catalog(monkeypatch, VoiceCatalog(voices=LIBRARY.voices[1:], wallet=VoiceWallet(0)))
+    out = _run("voices", "list").output
+    assert "Your voices" not in out and "Library" in out
+    assert "contact support" not in out
+
+
+class _FakePreviewPlayer:
+    instances: ClassVar[list[_FakePreviewPlayer]] = []
+
+    def __init__(self) -> None:
+        self.played: list[int] = []
+        self.stopped = False
+        _FakePreviewPlayer.instances.append(self)
+
+    def play(self, pcm, rate) -> None:  # type: ignore[no-untyped-def]
+        self.played.append(rate)
+
+    def wait(self, timeout=None) -> None:  # type: ignore[no-untyped-def]
+        return None
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+@pytest.fixture
+def fake_preview(monkeypatch):  # type: ignore[no-untyped-def]
+    import numpy as np
+
+    from swap_cli import voice_preview
+
+    fetched: list[str] = []
+
+    async def _load(voice_id, **kw):  # type: ignore[no-untyped-def]
+        fetched.append(voice_id)
+        return b"mp3"
+
+    _FakePreviewPlayer.instances = []
+    monkeypatch.setattr(voice_preview, "load_preview", _load)
+    monkeypatch.setattr(voice_preview, "decode_mp3", lambda data: (np.zeros(10, np.int16), 22050))
+    monkeypatch.setattr(voice_preview, "PreviewPlayer", _FakePreviewPlayer)
+    return fetched
+
+
+def test_listen_plays_a_library_sample_on_the_speakers(monkeypatch, fake_preview) -> None:  # type: ignore[no-untyped-def]
+    _catalog(monkeypatch, LIBRARY)  # note: 0 voice minutes
+    result = _run("voices", "listen", "roger")
+    assert result.exit_code == 0, result.output
+    assert fake_preview == ["lib-roger"]
+    player = _FakePreviewPlayer.instances[0]
+    assert player.played == [22050] and player.stopped
+    assert "Roger" in result.output
+
+
+@pytest.mark.parametrize(
+    "name,message",
+    [("Ama", "your own voice"), ("Sarah", "no sample"), ("Nobody", "No voice called")],
+)
+def test_listen_refuses_what_has_no_sample(monkeypatch, fake_preview, name, message) -> None:  # type: ignore[no-untyped-def]
+    _catalog(monkeypatch, LIBRARY)
+    result = _run("voices", "listen", name)
+    assert result.exit_code == 1
+    assert message in result.output
+    assert fake_preview == []
+
+
+def test_listen_reports_a_server_refusal(monkeypatch, fake_preview) -> None:  # type: ignore[no-untyped-def]
+    from swap_cli import voice_preview
+
+    async def _refused(voice_id, **kw):  # type: ignore[no-untyped-def]
+        raise credits.CreditsError("no_preview")
+
+    _catalog(monkeypatch, LIBRARY)
+    monkeypatch.setattr(voice_preview, "load_preview", _refused)
+    result = _run("voices", "listen", "Roger")
+    assert result.exit_code == 1
+    assert "has no sample to play" in result.output

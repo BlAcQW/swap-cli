@@ -1,7 +1,8 @@
 """`swap gui --voice`: a small window that only runs the voice changer.
 
 No face, no camera, no video. It checks the licence like the main app, loads
-the voices assigned to the licence, and won't start without voice minutes.
+the licence's own voices and the shared library (with free ▶ Listen samples),
+and won't start without voice minutes.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from .gui_voice import (
     wallet_colour,
 )
 from .version import __version__
+from .voice_choices import CUSTOM_VOICE_HINT, OWN_LIVE_HINT
 from .voice_client import VoiceCatalog, VoiceOption
 from .voice_wallet import VoiceWallet
 
@@ -47,8 +49,8 @@ class VoiceOnlyGUI(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"swap voice {__version__}")
-        width, height = 460, 600
-        self.minsize(420, 560)
+        width, height = 460, 680
+        self.minsize(420, 640)
         self.update_idletasks()
         x = max(0, (self.winfo_screenwidth() - width) // 2)
         y = max(0, (self.winfo_screenheight() - height) // 2)
@@ -86,9 +88,21 @@ class VoiceOnlyGUI(ctk.CTk):
 
         self._label(outer, "① Voice")
         self._voice_var = tk.StringVar(value="Loading voices…")
-        self._voice_dropdown = ctk.CTkComboBox(outer, values=[], variable=self._voice_var,
-                                               state="readonly", height=32)
-        self._voice_dropdown.pack(fill="x", pady=(2, 2))
+        pick = ctk.CTkFrame(outer, fg_color="transparent")
+        pick.pack(fill="x", pady=(2, 2))
+        pick.columnconfigure(0, weight=1)
+        self._voice_dropdown = ctk.CTkComboBox(
+            pick, values=[], variable=self._voice_var, state="readonly", height=32,
+            command=lambda _v=None: self._listen.set_voice(self._selected_voice()),
+        )
+        self._voice_dropdown.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        from .gui_voice_listen import ListenControl
+
+        self._listen = ListenControl(pick, outer, schedule=self._post, set_status=self._status,
+                                     own_hint=OWN_LIVE_HINT)
+        self._listen.button.grid(row=0, column=1)
+        ctk.CTkLabel(outer, text=CUSTOM_VOICE_HINT, anchor="w", wraplength=410,
+                     text_color="#6b7280", font=ctk.CTkFont(size=10)).pack(fill="x")
         self._wallet_label = ctk.CTkLabel(outer, text="", anchor="w", font=ctk.CTkFont(size=11))
         self._wallet_label.pack(fill="x", pady=(0, 10))
 
@@ -166,6 +180,7 @@ class VoiceOnlyGUI(ctk.CTk):
         values = list(self._labels) or [NO_VOICES]
         self._voice_dropdown.configure(values=values)
         self._voice_var.set(default_label(self._labels, config.load().last_voice_id) or NO_VOICES)
+        self._listen.set_voice(self._selected_voice())
         self._show_wallet(catalog.wallet)
         reason = blocked_reason(catalog, self._selected_voice())
         if reason:
@@ -281,6 +296,7 @@ class VoiceOnlyGUI(ctk.CTk):
         for box in (self._voice_dropdown, self._mic_dropdown, self._output_dropdown):
             box.configure(state="disabled" if running else "readonly")
         self._noise_switch.configure(state="disabled" if running else "normal")
+        self._listen.set_busy(running)  # the mic would pick the sample up
 
     # ── voucher ───────────────────────────────────────────────────────
 

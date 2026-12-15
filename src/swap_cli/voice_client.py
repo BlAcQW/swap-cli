@@ -2,9 +2,10 @@
 
 Customers never hold a voice-provider key: each phrase goes to
 `/api/cli/voice/convert`, the server forwards it to the voice provider with the
-voice the operator assigned to this licence, charges the licence's voice
-minutes, and streams the converted audio back. `/api/cli/voice/list` says which
-voices the licence may use and how many voice minutes are left.
+chosen voice, charges the licence's voice minutes, and streams the converted
+audio back. `/api/cli/voice/list` says which voices the licence may use — its
+own custom voices first, then the shared library — and how many voice minutes
+are left. `/api/cli/voice/preview` fetches a library voice's free MP3 sample.
 
 Auth and errors are the same as the credit endpoints (credits.py): licence key
 + device id in the body, failures as `{success: false, error: <code>}`, raised
@@ -39,12 +40,23 @@ DEFAULT_MIN_PHRASE_S = 0.3
 DEFAULT_INPUT_RATE = 16_000
 DEFAULT_OUTPUT_RATE = 24_000
 MIN_RATE, MAX_RATE = 8_000, 48_000  # any sample rate outside this is a bad header
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024  # a sample is a few seconds of MP3
+PREVIEW_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 
 
 @dataclass(frozen=True)
 class VoiceOption:
     voice_id: str
     name: str
+    # "own" = a custom voice made for this licence; "library" = shared with
+    # every customer. An older server sends neither field: everything is own.
+    kind: str = "own"
+    description: str = ""  # e.g. "American · male · middle-aged · Laid-back, casual"
+    preview: bool = False  # a free sample can be played (library voices)
+
+    @property
+    def is_library(self) -> bool:
+        return self.kind == "library"
 
 
 @dataclass(frozen=True)
@@ -96,8 +108,9 @@ def parse_catalog(data: dict[str, Any]) -> VoiceCatalog:
     raw_voices = data.get("voices")
     for item in raw_voices if isinstance(raw_voices, list) else []:
         if isinstance(item, dict) and item.get("voiceId"):
-            voice_id = str(item["voiceId"])
-            voices.append(VoiceOption(voice_id, str(item.get("name") or voice_id).strip()))
+            voices.append(_parse_voice(item))
+    # Own voices first, then the library — whatever order the server used.
+    voices.sort(key=lambda v: v.is_library)
     max_s = _number(data.get("maxPhraseSeconds"), DEFAULT_MAX_PHRASE_S, 1.0, 60.0)
     min_s = _number(data.get("minPhraseSeconds"), DEFAULT_MIN_PHRASE_S, 0.05, max_s / 2)
     return VoiceCatalog(
@@ -109,6 +122,18 @@ def parse_catalog(data: dict[str, Any]) -> VoiceCatalog:
                                       MIN_RATE, MAX_RATE)),
         output_sample_rate=int(_number(data.get("outputSampleRate"), DEFAULT_OUTPUT_RATE,
                                        MIN_RATE, MAX_RATE)),
+    )
+
+
+def _parse_voice(item: dict[str, Any]) -> VoiceOption:
+    voice_id = str(item["voiceId"])
+    description = item.get("description")
+    return VoiceOption(
+        voice_id=voice_id,
+        name=str(item.get("name") or voice_id).strip(),
+        kind="library" if item.get("kind") == "library" else "own",
+        description=description.strip() if isinstance(description, str) else "",
+        preview=item.get("preview") is True,
     )
 
 
@@ -207,6 +232,47 @@ async def convert_phrase(
         raise CreditsError("timeout") from err
     except httpx.RequestError as err:
         raise CreditsError("network", f"Couldn't reach the voice server: {err}") from err
+
+
+# ── preview ───────────────────────────────────────────────────────────────
+
+
+async def fetch_preview(voice_id: str, client: httpx.AsyncClient | None = None) -> bytes:
+    """A library voice's free sample as MP3 bytes. No voice minutes needed.
+
+    Raises CreditsError: the server's code (no_preview, voice_not_assigned, …),
+    `preview_too_large` past MAX_PREVIEW_BYTES, `server_error` for a reply
+    that isn't audio, `network` / `timeout` for connection trouble.
+    """
+    body = {**credits._auth(), "voiceId": voice_id}
+    url = f"{BACKEND_URL}/api/cli/voice/preview"
+    own = client is None
+    http = client or httpx.AsyncClient(timeout=PREVIEW_TIMEOUT)
+    try:
+        async with http.stream("POST", url, json=body, timeout=PREVIEW_TIMEOUT) as response:
+            if response.status_code != 200:
+                raise _error_from_body(response.status_code, await response.aread())
+            ctype = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            if not ctype.startswith("audio/"):
+                error = _error_from_body(200, await response.aread())
+                if error.code == "http_200":
+                    error = CreditsError("server_error", "The voice sample isn't audio — try again")
+                raise error
+            if to_seconds(response.headers.get("content-length")) > MAX_PREVIEW_BYTES:
+                raise CreditsError("preview_too_large")
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data += chunk
+                if len(data) > MAX_PREVIEW_BYTES:
+                    raise CreditsError("preview_too_large")
+            return bytes(data)
+    except httpx.TimeoutException as err:
+        raise CreditsError("timeout", "The voice sample took too long to download") from err
+    except httpx.RequestError as err:
+        raise CreditsError("network", f"Couldn't reach the voice server: {err}") from err
+    finally:
+        if own:
+            await http.aclose()
 
 
 # ── what to do about a failure ────────────────────────────────────────────
