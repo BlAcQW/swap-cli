@@ -163,9 +163,9 @@ async def test_redeem_registers_device_then_retries(monkeypatch) -> None:
     monkeypatch.setattr(credits, "_post", fake_post)
     monkeypatch.setattr(license, "validate", fake_validate)
 
-    bal = await credits.redeem("swap-cr-abcd")
+    result = await credits.redeem("swap-cr-abcd")
 
-    assert bal.seconds == 240
+    assert result.balance.seconds == 240
     assert calls == {"post": 2, "validate": 1}  # failed → registered → retried
 
 

@@ -43,6 +43,7 @@ class Display:
         watermark_enabled: callable | None = None,  # type: ignore[valid-type]
         show_window: bool = True,
         on_first_frame: callable | None = None,  # type: ignore[valid-type]
+        video_delay: callable | None = None,  # type: ignore[valid-type]
     ) -> None:
         self._track = track
         self._record_path = record_path
@@ -71,6 +72,12 @@ class Display:
         # Polled each frame so the GUI switch applies mid-session. None = on
         # whenever a remover was built.
         self._watermark_enabled = watermark_enabled
+        # Voice sync: seconds to hold frames back on the VIRTUAL CAMERA only
+        # (the preview and the recording stay live). Read every frame so it
+        # follows the voice changer starting/stopping and the user's fine-tune.
+        # None or 0 = frames go out exactly as before.
+        self._video_delay = video_delay
+        self._delay_line: Any = None
         self._writer: cv2.VideoWriter | None = None
         # pyvirtualcam.Camera — lazy-init on first frame so we know the
         # actual width/height from Decart's stream rather than guessing.
@@ -152,9 +159,10 @@ class Display:
                 # pyvirtualcam expects RGB.
                 if self._virtual_camera:
                     self._maybe_init_vcam(bgr.shape, fps_guess=20)
-                    if self._vcam is not None:
+                    out = self._delayed_for_vcam(bgr) if self._vcam is not None else None
+                    if out is not None:
                         try:
-                            self._send_to_vcam(bgr)
+                            self._send_to_vcam(out)
                         except Exception as err:  # noqa: BLE001
                             print(f"[display] vcam send error: {err}", flush=True)
                             # Don't tear the driver down on a single bad frame.
@@ -277,6 +285,25 @@ class Display:
                 )
         except Exception as err:  # noqa: BLE001 — capture is best-effort
             print(f"[display] watermark capture error: {err}", flush=True)
+
+    def _video_hold(self) -> float:
+        if self._video_delay is None:
+            return 0.0
+        try:
+            return max(0.0, float(self._video_delay()))
+        except Exception:  # a broken hook must not kill the stream
+            return 0.0
+
+    def _delayed_for_vcam(self, bgr: np.ndarray) -> np.ndarray | None:
+        """The frame the virtual camera should show now (None = nothing new)."""
+        hold = self._video_hold()
+        if hold <= 0 and self._delay_line is None:
+            return bgr  # no sync: exactly the old path, no encoding
+        if self._delay_line is None:
+            from .video_delay import FrameDelayLine
+
+            self._delay_line = FrameDelayLine()
+        return self._delay_line.push(bgr, hold)
 
     def _maybe_init_writer(self, shape: tuple[int, ...], fps_guess: int) -> None:
         if self._record_path is None or self._writer is not None:

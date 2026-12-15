@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import shutil
 import socket
 import sys
 from pathlib import Path
@@ -16,6 +15,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from . import config, license
+from .cli_voice import voice as _voice_command
+from .cli_voice import voices_app
 from .runtime import DEFAULT_PROMPT, RunOptions, run_session
 from .version import __version__
 
@@ -28,13 +29,9 @@ app = typer.Typer(
 console = Console()
 err_console = Console(stderr=True)
 
-# Voice cloning subcommand group.
-voices_app = typer.Typer(
-    name="voices",
-    help="Manage voice cloning library and dependencies (optional feature).",
-    no_args_is_help=True,
-)
+# Voice changer: `swap voices list|devices` and `swap voice` (cli_voice.py).
 app.add_typer(voices_app, name="voices")
+app.command(name="voice")(_voice_command)
 
 
 @app.command()
@@ -49,11 +46,39 @@ def gui(
         bool,
         typer.Option(
             "--voice",
-            help="Open a stripped voice-only window (no face/camera/Decart).",
+            help="Open the voice-only window (voice changer for calls, no video).",
         ),
     ] = False,
+    voice_sync: Annotated[
+        bool | None,
+        typer.Option(
+            "--voice-sync/--no-voice-sync",
+            help=(
+                "Hold the call's video back so lips match the changed voice (on by "
+                "default). Saved for next time. No effect in the voice-only window."
+            ),
+        ),
+    ] = None,
+    voice_sync_delay: Annotated[
+        float | None,
+        typer.Option(
+            "--voice-sync-delay",
+            metavar="SECONDS",
+            help=(
+                "How late voice and video reach the call in sync mode (2-10 s, "
+                "default 5). Raise it if you're told voice is arriving late. Saved."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Launch the desktop GUI (recommended for non-developers)."""
+    updates: dict[str, object] = {}
+    if voice_sync is not None:
+        updates["voice_sync"] = voice_sync
+    if voice_sync_delay is not None:
+        updates["voice_sync_delay"] = config.clamp_sync_delay(voice_sync_delay)
+    if updates:
+        config.update(**updates)
     try:
         from .gui import launch
     except ImportError as err:
@@ -174,22 +199,34 @@ def setup(
 def redeem(
     code: Annotated[str, typer.Argument(help="Voucher code (SWAP-CR-…)")],
 ) -> None:
-    """Redeem a prepaid credit voucher."""
+    """Redeem a prepaid voucher — video credit or voice minutes."""
     from . import credits
 
     async def _run() -> int:
         try:
-            balance = await credits.redeem(code)
+            result = await credits.redeem(code)
         except credits.CreditsError as err:
             err_console.print(f"[red]{err}[/red]")
             return 1
-        console.print(
-            Panel.fit(
-                f"Credit added.\n\nBalance: [bold]{balance.label}[/bold]",
-                title="✓ Voucher redeemed",
-                border_style="green",
-            )
-        )
+        body = "\n".join([result.message, "", *result.balance.lines()])
+        console.print(Panel.fit(body, title="✓ Voucher redeemed", border_style="green"))
+        return 0
+
+    raise typer.Exit(asyncio.run(_run()))
+
+
+@app.command()
+def balance() -> None:
+    """Show what's left: video credit and voice minutes."""
+    from . import credits
+
+    async def _run() -> int:
+        try:
+            bal = await credits.balance()
+        except credits.CreditsError as err:
+            err_console.print(f"[red]Couldn't fetch your balance: {err}[/red]")
+            return 1
+        console.print("\n".join(bal.lines()))
         return 0
 
     raise typer.Exit(asyncio.run(_run()))
@@ -491,738 +528,6 @@ def capture_watermark(
     )
 
 
-@app.command()
-def voice(
-    voice: Annotated[
-        str,
-        typer.Option(
-            "--voice",
-            "-v",
-            help="Voice id or name (e.g. 'aria' or your custom voice).",
-        ),
-    ],
-    mic: Annotated[
-        int | None,
-        typer.Option(
-            "--mic",
-            help="Microphone device index. Default: system default mic.",
-        ),
-    ] = None,
-    output: Annotated[
-        int | None,
-        typer.Option(
-            "--output",
-            "-o",
-            help="Output device index. Default: auto-detected virtual cable.",
-        ),
-    ] = None,
-) -> None:
-    """Run voice cloning standalone for live calls. Press Ctrl+C to stop.
-
-    Voice runs entirely on your local GPU — no Decart connection, no
-    tokens spent. Open Zoom/Meet/Discord with the virtual cable as your
-    microphone (e.g. 'CABLE Output' / 'BlackHole 2ch') and speak — the
-    other side hears the cloned voice.
-    """
-    _run_voice_session(voice_name=voice, mic=mic, output=output, seconds=0)
-
-
-def _run_voice_session(
-    *,
-    voice_name: str,
-    mic: int | None,
-    output: int | None,
-    seconds: int,
-) -> None:
-    """Shared body for `swap voice` (forever) and `swap voices test` (timed)."""
-    import asyncio
-
-    from . import voice_ops, voice_router
-    from .voice_track import VoiceTrack, VoiceTrackOptions
-
-    target = voice_ops.find_voice_by_name_or_id(voice_name)
-    if target is None:
-        err_console.print(
-            f"[red]Voice '{voice_name}' not found.[/red] "
-            "Run [bold]swap voices list[/bold] to see available voices."
-        )
-        raise typer.Exit(1)
-
-    # Sprint 14d: gate on engine readiness before spinning up audio
-    # devices. Otherwise the user gets an opaque RuntimeError mid-init.
-    from . import voice_engines
-
-    cfg_engine = config.load().voice_engine
-    engine = voice_engines.get_engine(cfg_engine)
-    if not engine.is_available():
-        err_console.print(
-            f"[red]Voice engine '{cfg_engine}' isn't installed.[/red] "
-            "Run [bold]swap voices install[/bold]."
-        )
-        raise typer.Exit(1)
-    if not engine.is_ready():
-        err_console.print(
-            "[red]No RVC .pth voices registered.[/red] "
-            "Add one with [bold]swap voices add-rvc /path/to/model.pth --name X[/bold].\n"
-            "Get models from [link]https://huggingface.co/lj1995/VoiceConversionWebUI[/link] "
-            "or [link]https://weights.gg[/link], or train your own with Applio."
-        )
-        raise typer.Exit(1)
-
-    mic_idx, out_idx = voice_ops.resolve_voice_devices(mic, output)
-    cable_hint = voice_router.virtual_cable_hint()
-
-    if out_idx is None:
-        err_console.print(
-            f"[yellow]No virtual audio cable detected.[/yellow] Install "
-            f"[bold]{cable_hint.name}[/bold] so apps like Zoom/Meet can hear "
-            f"the cloned voice. Continuing — converted audio will be silent."
-        )
-
-    duration = "until Ctrl+C" if seconds <= 0 else f"{seconds}s"
-    console.print(
-        Panel.fit(
-            f"voice: [bold]{target.name}[/bold] ({target.source})\n"
-            f"mic device: {mic_idx}\n"
-            f"output device: {out_idx if out_idx is not None else '[dim]none — silent[/dim]'}\n"
-            f"duration: {duration}\n\n"
-            "[dim]Local GPU only. No Decart. Zero tokens spent.[/dim]",
-            title="▶ swap voice",
-            border_style="cyan",
-        )
-    )
-
-    cfg = config.load()
-
-    async def _run() -> None:
-        track = VoiceTrack(
-            VoiceTrackOptions(
-                voice=target,
-                microphone_device=mic_idx,
-                output_device=out_idx,
-                engine_name=cfg.voice_engine,
-                fast=cfg.voice_fast,
-            )
-        )
-        track.start(on_status=lambda s: console.print(f"[dim]{s}[/dim]"))
-        try:
-            if seconds > 0:
-                await asyncio.sleep(seconds)
-            else:
-                while True:
-                    await asyncio.sleep(60)
-        finally:
-            await track.stop()
-
-    try:
-        asyncio.run(_run())
-        console.print("[green]✓ done.[/green]")
-    except KeyboardInterrupt:
-        console.print("\n[dim]interrupted.[/dim]")
-    except Exception as err:  # noqa: BLE001
-        err_console.print(f"[red]voice session failed: {err}[/red]")
-        raise typer.Exit(1) from err
-
-
-# ── voices ─────────────────────────────────────────────────────────────────
-
-
-@voices_app.command("install")
-def voices_install(
-    starter: Annotated[
-        str | None,
-        typer.Option(
-            "--starter",
-            help="Auto-download a specific catalog voice after install (e.g. soft-asmr).",
-        ),
-    ] = None,
-    no_starter: Annotated[
-        bool,
-        typer.Option(
-            "--no-starter",
-            help="Skip the post-install starter-voice prompt entirely.",
-        ),
-    ] = False,
-) -> None:
-    """Install voice deps for the RVC streaming engine.
-
-    Sprint 14e: Pulls CUDA-matched PyTorch first (Win/Linux NVIDIA),
-    then RVC's runtime deps + rvc-python + fairseq. ~3–5 GB total.
-
-    Sprint 14g: After deps install, optionally download a starter voice
-    so users can run `swap gui --voice` immediately. Interactive by
-    default; use --starter <slug> for CI or --no-starter to skip.
-    """
-    from . import rvc_catalog, voice_engines, voice_ops, voice_prereq
-
-    pre = voice_prereq.check_all()
-    if not pre.gpu.ok:
-        err_console.print(
-            f"[red]✗ {pre.gpu.label}.[/red] {pre.gpu.hint or ''}\n"
-            "[red]Voice features require a supported GPU.[/red]"
-        )
-        raise typer.Exit(2)
-
-    # Surface ffmpeg + Build Tools issues BEFORE the long pip install.
-    if not pre.ffmpeg.ok:
-        err_console.print(
-            f"[red]✗ {pre.ffmpeg.label}.[/red] {pre.ffmpeg.hint}"
-        )
-        raise typer.Exit(2)
-    if not pre.build_tools.ok:
-        err_console.print(
-            f"[red]✗ {pre.build_tools.label}.[/red] {pre.build_tools.hint}"
-        )
-        raise typer.Exit(2)
-
-    if pre.deps_installed.ok:
-        console.print("[green]✓ voice deps already installed.[/green]")
-    else:
-        console.print(
-            "Installing RVC voice stack — CUDA torch, runtime deps, rvc-python, fairseq …"
-        )
-        if not voice_ops.install_voice_deps():
-            err_console.print("[red]pip install failed.[/red]")
-            raise typer.Exit(1)
-        console.print("[green]✓ voice deps installed.[/green]")
-
-    # Sprint 14g: voice deps are in place; offer a starter voice so the
-    # user has something to immediately try.
-    rvc_engine = voice_engines.get_engine("rvc")
-    if rvc_engine.is_ready():
-        # User already has at least one rvc-* voice — nothing to do.
-        return
-
-    if no_starter:
-        console.print(
-            "\n[dim]No voice registered yet. Browse with `swap voices catalog` "
-            "or run `swap voices download <slug>`.[/dim]"
-        )
-        return
-
-    if starter is not None:
-        entry = rvc_catalog.find(starter)
-        if entry is None:
-            err_console.print(
-                f"[red]Unknown catalog slug '{starter}'.[/red] "
-                "Run [bold]swap voices catalog[/bold] to see options."
-            )
-            raise typer.Exit(1)
-        _download_catalog_entry(entry)
-        return
-
-    # Interactive prompt — only when stdin is a TTY. Piped input skips.
-    if not sys.stdin.isatty():
-        console.print(
-            "\n[dim]No voice registered yet. Run `swap voices catalog` to "
-            "browse, or `swap voices install --starter <slug>` for a non-"
-            "interactive setup.[/dim]"
-        )
-        return
-
-    starter_entry = rvc_catalog.starter()
-    prompt_msg = (
-        f"\n[bold]Download a starter voice?[/bold] "
-        f"({starter_entry.name}, ~{starter_entry.total_size_mb} MB) [Y/n] "
-    )
-    answer = typer.prompt(prompt_msg, default="Y", show_default=False).strip().lower()
-    if answer in ("", "y", "yes"):
-        _download_catalog_entry(starter_entry)
-    else:
-        console.print(
-            "[dim]Skipped. Browse with `swap voices catalog` whenever you're ready.[/dim]"
-        )
-
-
-def _download_catalog_entry(entry) -> None:  # type: ignore[no-untyped-def]
-    """Shared helper for the install starter + standalone download command."""
-    from rich.progress import (
-        BarColumn,
-        DownloadColumn,
-        Progress,
-        TextColumn,
-        TimeRemainingColumn,
-        TransferSpeedColumn,
-    )
-
-    from . import voice_ops
-
-    progress = Progress(
-        TextColumn("[bold blue]{task.fields[fname]}[/bold blue]"),
-        BarColumn(),
-        DownloadColumn(),
-        TransferSpeedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-    )
-    task_id: dict[str, int] = {}
-
-    def on_progress(fname: str, done: int, total: int) -> None:
-        if fname not in task_id:
-            task_id[fname] = progress.add_task("download", total=total or None, fname=fname)
-        progress.update(task_id[fname], completed=done)
-
-    with progress:
-        try:
-            voice = voice_ops.download_catalog_voice(entry, on_progress=on_progress)
-        except RuntimeError as err:
-            err_console.print(f"[red]{err}[/red]")
-            raise typer.Exit(1) from err
-        except Exception as err:  # noqa: BLE001 — httpx/network failures
-            err_console.print(f"[red]download failed: {err}[/red]")
-            raise typer.Exit(1) from err
-
-    console.print(
-        f"[green]✓ Voice ready:[/green] [bold]{voice.name}[/bold] (id: {voice.id})\n"
-        "[dim]Try it with `swap gui --voice`.[/dim]"
-    )
-
-
-@voices_app.command("devices")
-def voices_devices() -> None:
-    """List audio devices with hints — pick mic + output by index."""
-    from . import voice_router
-
-    inputs, outputs = voice_router.list_audio_devices()
-
-    table = Table(title="Audio inputs (microphones)", show_header=True, box=None)
-    table.add_column("idx", style="dim", justify="right")
-    table.add_column("name")
-    table.add_column("rate", justify="right")
-    table.add_column("ch", justify="right")
-    table.add_column("hint")
-    for dev in inputs:
-        idx = dev.get("index")
-        name = str(dev.get("name", "?"))
-        rate = int(dev.get("default_samplerate", 0))
-        ch = int(dev.get("max_input_channels", 0))
-        if voice_router.is_shim_input_device(name):
-            hint = "[red]✗ skip — Windows shim, returns silence[/red]"
-        else:
-            hint = "[green]✓ real mic[/green]"
-        table.add_row(str(idx), name, f"{rate}Hz", str(ch), hint)
-    console.print(table)
-
-    table = Table(title="Audio outputs", show_header=True, box=None)
-    table.add_column("idx", style="dim", justify="right")
-    table.add_column("name")
-    table.add_column("rate", justify="right")
-    table.add_column("ch", justify="right")
-    table.add_column("hint")
-    cable = voice_router.detect_virtual_cable_in_devices(outputs)
-    cable_idx = cable.get("index") if cable else None
-    for dev in outputs:
-        idx = dev.get("index")
-        name = str(dev.get("name", "?"))
-        rate = int(dev.get("default_samplerate", 0))
-        ch = int(dev.get("max_output_channels", 0))
-        if idx == cable_idx:
-            hint = "[bold yellow]★ virtual cable — pick this for swap output[/bold yellow]"
-        else:
-            hint = "[dim]speakers / headphones[/dim]"
-        table.add_row(str(idx), name, f"{rate}Hz", str(ch), hint)
-    console.print(table)
-
-
-@voices_app.command("fast")
-def voices_fast(
-    state: Annotated[
-        str | None,
-        typer.Argument(
-            help="'on' or 'off'. Omit to print current setting.",
-        ),
-    ] = None,
-) -> None:
-    """Toggle Fast mode for voice streaming.
-
-    Fast mode skips RVC's Faiss retrieval (sets index_rate=0). On voices
-    with large .index files (e.g. calm-man's 607 MB), this is the
-    difference between real-time and falling behind. Quality loss is
-    real but acceptable for "make it work" — try Fast first, then turn
-    it off if your hardware can keep up.
-    """
-    from . import config as _config
-
-    cfg = _config.load()
-    if state is None:
-        cur = "on" if cfg.voice_fast else "off"
-        console.print(f"voice fast mode: [bold]{cur}[/bold]")
-        return
-
-    norm = state.strip().lower()
-    if norm in ("on", "true", "1", "yes", "y"):
-        _config.update(voice_fast=True)
-        console.print(
-            "[green]✓ Fast mode ON[/green] — index_rate=0, "
-            "Faiss retrieval skipped."
-        )
-    elif norm in ("off", "false", "0", "no", "n"):
-        _config.update(voice_fast=False)
-        console.print(
-            "[green]✓ Fast mode OFF[/green] — index_rate at default, full quality."
-        )
-    else:
-        err_console.print(
-            f"[red]Unknown state '{state}'.[/red] Use 'on' or 'off'."
-        )
-        raise typer.Exit(1)
-
-
-@voices_app.command("repair")
-def voices_repair() -> None:
-    """Migrate existing voice installs to the working fairseq fork.
-
-    Four fixes (idempotent — safe to re-run):
-      1. Replace CPU-only torch with CUDA-matched wheels on NVIDIA boxes.
-         Without this, rvc-python falls back to CPU on a 4070+ and
-         streaming is too slow.
-      2. Reinstall fairseq from One-sixth/fairseq — RVC-friendly fork
-         with dataclass + omegaconf fixes baked in. Replaces the broken
-         facebookresearch fairseq main that pre-14g.4 installs picked up.
-      3. Pip-install fairseq's runtime deps (hydra-core, bitarray, regex,
-         sacrebleu, scikit-learn, etc.) that --no-deps fairseq doesn't
-         pull. Pre-14g.3 installs missed these.
-      4. Patch fairseq's mutable dataclass defaults if any are still
-         present (no-op on the One-sixth fork; safety belt for users who
-         installed manually).
-
-    Run this if voice sessions fail with anything resembling:
-        rvc_python.configs.config | No supported Nvidia GPU found
-        ModuleNotFoundError: No module named 'hydra'
-        ValueError: mutable default ... for field common is not allowed
-        Object of unsupported type: '_MISSING_TYPE'
-    """
-    from . import voice_ops
-
-    console.print("[bold]Step 1/4[/bold]: replacing CPU torch with CUDA wheels …")
-    if not voice_ops.reinstall_cuda_torch():
-        err_console.print(
-            "[red]CUDA torch install failed — see error above.[/red] "
-            "If you don't have an NVIDIA GPU this step is skipped."
-        )
-        raise typer.Exit(1)
-    if voice_ops.is_cuda_torch_available():
-        console.print("[green]✓ CUDA torch installed.[/green]")
-    else:
-        # Skipped (no nvidia-smi) or genuinely unavailable; not an error.
-        console.print("[dim]No CUDA platform detected — skipped.[/dim]")
-
-    console.print("[bold]Step 2/4[/bold]: reinstalling fairseq from One-sixth fork …")
-    if not voice_ops.reinstall_fairseq_from_fork():
-        err_console.print(
-            "[red]fairseq reinstall failed — see error above.[/red]"
-        )
-        raise typer.Exit(1)
-    console.print("[green]✓ fairseq from One-sixth/fairseq installed.[/green]")
-
-    console.print("[bold]Step 3/4[/bold]: installing fairseq runtime deps …")
-    if not voice_ops.install_fairseq_runtime_deps():
-        err_console.print(
-            "[red]pip install failed — see error above.[/red] "
-            "If you haven't run [bold]swap voices install[/bold] yet, do that first."
-        )
-        raise typer.Exit(1)
-    console.print("[green]✓ fairseq runtime deps in place.[/green]")
-
-    console.print("[bold]Step 4/4[/bold]: patching fairseq dataclass defaults …")
-    if not voice_ops.patch_fairseq_dataclass_defaults():
-        err_console.print(
-            "[red]Patch failed — see error above.[/red] "
-            "If fairseq isn't installed yet, run [bold]swap voices install[/bold] first."
-        )
-        raise typer.Exit(1)
-    console.print(
-        "[green]✓ fairseq dataclass patch applied (or already in place).[/green]\n"
-        "[dim]Retry `swap gui --voice` or `swap voice -v <name>`.[/dim]"
-    )
-
-
-@voices_app.command("list")
-def voices_list() -> None:
-    """List the user-added RVC voices."""
-    from . import voice_ops
-
-    _, user = voice_ops.list_all()
-
-    table = Table(title="Your voices (RVC)", show_header=True, box=None)
-    table.add_column("id", style="dim")
-    table.add_column("name")
-    table.add_column("description")
-    if not user:
-        table.add_row(
-            "(empty)", "—",
-            "Download an RVC .pth (weights.gg or HF lj1995/VoiceConversionWebUI), "
-            "then `swap voices add-rvc /path/to/model.pth --name \"Name\"`.",
-        )
-    for v in user:
-        table.add_row(v.id, v.name, v.description)
-    console.print(table)
-
-
-@voices_app.command("add")
-def voices_add(
-    path: Annotated[Path, typer.Argument(help="Path to an RVC .pth model.")],
-    name: Annotated[
-        str | None,
-        typer.Option("--name", "-n", help="Display name. Defaults to file stem."),
-    ] = None,
-) -> None:
-    """Deprecated alias of `swap voices add-rvc`.
-
-    Sprint 14e removed OpenVoice; the WAV-to-embedding flow no longer
-    exists. To clone your own voice, train an RVC model with Applio
-    (https://github.com/IAHispano/Applio) and register the resulting
-    .pth + .index here.
-    """
-    err_console.print(
-        "[yellow]`swap voices add` (OpenVoice WAV→embedding) was removed in 14e.[/yellow]\n"
-        "Use [bold]swap voices add-rvc /path/to/model.pth --name X[/bold] for an "
-        "RVC .pth, or train your own with Applio.\n"
-        "Forwarding to add-rvc with the supplied path …"
-    )
-    from . import voice_ops
-
-    try:
-        voice = voice_ops.add_rvc_voice(path, name)
-    except FileNotFoundError as err:
-        err_console.print(f"[red]{err}[/red]")
-        raise typer.Exit(1) from err
-    except (ValueError, RuntimeError) as err:
-        err_console.print(f"[red]{err}[/red]")
-        raise typer.Exit(2) from err
-
-    console.print(
-        f"[green]✓ Added[/green] [bold]{voice.name}[/bold] (id: {voice.id})"
-    )
-
-
-@voices_app.command("remove")
-def voices_remove(
-    name: Annotated[str, typer.Argument(help="Voice name or id to remove.")],
-) -> None:
-    """Remove a custom voice from your library."""
-    from . import voice_ops
-
-    if voice_ops.remove_user_voice(name):
-        console.print(f"[green]✓ Removed[/green] {name}.")
-    else:
-        err_console.print(
-            f"[red]No user voice named/id matching '{name}'.[/red]"
-        )
-        raise typer.Exit(1)
-
-
-@voices_app.command("add-rvc")
-def voices_add_rvc(
-    pth: Annotated[Path, typer.Argument(help="Path to the RVC .pth model file.")],
-    name: Annotated[
-        str | None,
-        typer.Option("--name", "-n", help="Display name. Defaults to file stem."),
-    ] = None,
-    index: Annotated[
-        Path | None,
-        typer.Option(
-            "--index",
-            "-i",
-            help="Optional .index file (Faiss retrieval index — improves quality).",
-        ),
-    ] = None,
-) -> None:
-    """Register an RVC voice model. The .pth file is copied into swap-cli's
-    model directory; an optional .index file can be provided alongside.
-
-    After registering, switch to the RVC engine with `swap voices engine rvc`
-    and the voice appears in the GUI dropdown / `swap voice -v` list.
-    """
-    from . import voice_ops
-
-    try:
-        voice = voice_ops.add_rvc_voice(pth, name=name, index_path=index)
-    except (FileNotFoundError, ValueError) as err:
-        err_console.print(f"[red]{err}[/red]")
-        raise typer.Exit(1) from err
-
-    console.print(
-        f"[green]✓ Registered RVC voice[/green] [bold]{voice.name}[/bold] "
-        f"(id: {voice.id})"
-    )
-    console.print(
-        "[dim]Switch to RVC engine: [bold]swap voices engine rvc[/bold]\n"
-        "Then pick the voice in the GUI dropdown or `swap voice -v "
-        f"{voice.id}`.[/dim]"
-    )
-
-
-@voices_app.command("remove-rvc")
-def voices_remove_rvc(
-    name: Annotated[str, typer.Argument(help="RVC voice name or id.")],
-) -> None:
-    """Remove an RVC voice and its model files."""
-    from . import voice_ops
-
-    if voice_ops.remove_rvc_voice(name):
-        console.print(f"[green]✓ Removed RVC voice[/green] {name}.")
-    else:
-        err_console.print(f"[red]No RVC voice matching '{name}'.[/red]")
-        raise typer.Exit(1)
-
-
-@voices_app.command("catalog")
-def voices_catalog() -> None:
-    """List curated RVC voices available via `swap voices download`.
-
-    These are mirrored to our GitHub Releases — stable URLs, license-
-    vetted personas (no real people, no copyrighted IP).
-    """
-    from . import rvc_catalog
-
-    table = Table(title="Curated voice catalog", show_header=True, box=None)
-    table.add_column("slug", style="dim")
-    table.add_column("name")
-    table.add_column("size", justify="right")
-    table.add_column("description")
-    for entry in rvc_catalog.CATALOG:
-        starter_marker = " [yellow]★[/yellow]" if entry.slug == rvc_catalog.STARTER_SLUG else ""
-        table.add_row(
-            entry.slug + starter_marker,
-            entry.name,
-            f"{entry.total_size_mb} MB",
-            entry.description,
-        )
-    console.print(table)
-    console.print(
-        f"\n[dim]★ = default starter (smallest). "
-        f"Download with [bold]swap voices download <slug>[/bold].[/dim]"
-    )
-
-
-@voices_app.command("download")
-def voices_download(
-    slug: Annotated[
-        str,
-        typer.Argument(help="Catalog slug — see `swap voices catalog` for options."),
-    ],
-) -> None:
-    """Download a curated RVC voice from our mirror and register it."""
-    from . import rvc_catalog, voice_engines
-
-    rvc_engine = voice_engines.get_engine("rvc")
-    if not rvc_engine.is_available():
-        err_console.print(
-            "[red]RVC isn't installed.[/red] Run [bold]swap voices install[/bold] first."
-        )
-        raise typer.Exit(1)
-
-    entry = rvc_catalog.find(slug)
-    if entry is None:
-        err_console.print(
-            f"[red]Unknown catalog slug '{slug}'.[/red] "
-            "Run [bold]swap voices catalog[/bold] to see options."
-        )
-        raise typer.Exit(1)
-
-    _download_catalog_entry(entry)
-
-
-@voices_app.command("engine")
-def voices_engine(
-    name: Annotated[
-        str | None,
-        typer.Argument(
-            help="Engine to set as default. Omit to print current setting + list.",
-        ),
-    ] = None,
-) -> None:
-    """Pick which engine handles live voice streaming.
-
-    Sprint 14e: only 'rvc' is registered. Field exists for forward
-    compatibility with future engines (Applio, GPT-SoVITS).
-    """
-    from . import config as _config
-    from . import voice_engines
-
-    cfg = _config.load()
-    if name is None:
-        # Show current + available engines. "available?" = deps installed,
-        # "ready?" = also has at least one usable voice (RVC needs a .pth).
-        table = Table(title="Voice engines", show_header=True, box=None)
-        table.add_column("name", style="dim")
-        table.add_column("display name")
-        table.add_column("available?")
-        table.add_column("ready?")
-        table.add_column("active")
-        for engine_name in voice_engines.available_engines():
-            engine = voice_engines.get_engine(engine_name)
-            available = "[green]✓[/green]" if engine.is_available() else "[red]✗[/red]"
-            ready = "[green]✓[/green]" if engine.is_ready() else "[red]✗[/red]"
-            active = "[bold]●[/bold]" if engine_name == cfg.voice_engine else ""
-            table.add_row(engine.name, engine.display_name, available, ready, active)
-        console.print(table)
-        return
-
-    if name not in voice_engines.available_engines():
-        err_console.print(
-            f"[red]Unknown engine '{name}'.[/red] "
-            f"Known: {voice_engines.available_engines()}"
-        )
-        raise typer.Exit(1)
-
-    engine = voice_engines.get_engine(name)
-    if not engine.is_available():
-        # Refuse — Sprint 14d. Setting an unavailable engine as active
-        # left users in a corrupt state (engine ✗ ●) where Live failed
-        # opaquely. Force them to install first.
-        err_console.print(
-            f"[red]✗ Engine '{name}' isn't installed.[/red] "
-            "Run [bold]swap voices install[/bold] first, then retry."
-        )
-        raise typer.Exit(1)
-
-    _config.update(voice_engine=name)
-    console.print(
-        f"[green]✓ Default voice engine set to[/green] [bold]{name}[/bold]"
-        f" ({engine.display_name})."
-    )
-    # Soft-warn if available but not ready (e.g. RVC installed, no .pth yet).
-    if not engine.is_ready():
-        console.print(
-            f"[yellow]Note: '{name}' is available but not ready — "
-            "no usable voice registered yet.[/yellow] "
-            "For RVC, run [bold]swap voices add-rvc /path/to/model.pth --name X[/bold]."
-        )
-
-
-@voices_app.command("test")
-def voices_test(
-    voice: Annotated[
-        str,
-        typer.Option(
-            "--voice",
-            "-v",
-            help="Voice id or name (e.g. 'aria', 'Aria', or your custom voice).",
-        ),
-    ],
-    seconds: Annotated[
-        int,
-        typer.Option(
-            "--seconds",
-            "-s",
-            help="Stop automatically after N seconds. 0 = run until Ctrl+C.",
-        ),
-    ] = 30,
-    mic: Annotated[
-        int | None,
-        typer.Option("--mic", help="Microphone device index. Default: system default."),
-    ] = None,
-    output: Annotated[
-        int | None,
-        typer.Option("--output", help="Output device index. Default: auto-detected virtual cable."),
-    ] = None,
-) -> None:
-    """Test voice cloning briefly (default 30s). Lighter sibling of `swap voice`."""
-    _run_voice_session(voice_name=voice, mic=mic, output=output, seconds=seconds)
-
-
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
@@ -1289,6 +594,9 @@ async def _doctor() -> None:
                 if bal.seconds >= 5
                 else f"[yellow]⚠ {bal.label} — redeem a voucher[/yellow]",
             )
+            if bal.voice is not None:
+                # Voice is optional: an empty wallet is a note, never a failure.
+                _add("voice minutes", f"[dim]{bal.voice.summary()}[/dim]")
         except Exception as err:  # diagnostics must never crash
             _add("credit remaining", f"[yellow]⚠ couldn't fetch ({err})[/yellow]")
     else:
@@ -1345,43 +653,11 @@ async def _doctor() -> None:
     _add("opencv import", _import_ok("cv2"))
     _add("av import", _import_ok("av"))
 
-    # ffmpeg on PATH — RVC needs it for any non-WAV codec; missing
-    # ffmpeg accounts for ~half the 'file failed to load' errors per
-    # the upstream RVC community.
-    if shutil.which("ffmpeg") is not None:
-        _add("ffmpeg on PATH", "[green]✓[/green]")
-    else:
-        if sys.platform == "win32":
-            hint = "winget install Gyan.FFmpeg"
-        elif sys.platform == "darwin":
-            hint = "brew install ffmpeg"
-        else:
-            hint = "sudo apt install ffmpeg"
-        _add("ffmpeg on PATH", f"[red]✗ {hint}[/red]")
-
-    # PyTorch CUDA — only relevant on a machine with an NVIDIA GPU.
-    # Common failure: the user pip-installed torch from PyPI default,
-    # got the CPU wheel, and then RVC silently falls back to CPU. Surface
-    # it explicitly so they notice without running a session.
-    _add("torch CUDA", _torch_cuda_label())
-
-    # RVC base models — hubert_base.pt + rmvpe.pt. First session
-    # downloads these ~370 MB; until that finishes, the session waits.
-    # Surfacing them here tells users whether to expect a pause.
-    from . import voice_prereq
-
-    rvc_check = voice_prereq._check_rvc_base_models()
-    if rvc_check.ok:
-        _add("rvc base models", f"[green]✓ {rvc_check.label}[/green]")
-    else:
-        _add(
-            "rvc base models",
-            f"[yellow]⚠ {rvc_check.label} — {rvc_check.hint}[/yellow]",
-        )
-
     # Virtual camera driver (Sprint 14k) — when present, swap can stream
     # the deepfake straight into Zoom/Meet/Discord without OBS open.
-    vcam_check = voice_prereq._check_obs_vcam()
+    from . import driver_checks
+
+    vcam_check = driver_checks.check_obs_vcam()
     if vcam_check.ok:
         _add("virtual camera", f"[green]✓ {vcam_check.label}[/green]")
     else:
@@ -1389,6 +665,16 @@ async def _doctor() -> None:
             "virtual camera",
             f"[yellow]⚠ {vcam_check.label} — {vcam_check.hint}[/yellow]",
         )
+
+    # Voice changer — optional, so problems here are warnings, never failures.
+    _add("audio (voice)", _audio_label())
+    cable_check = driver_checks.check_audio_cable()
+    _add(
+        "virtual audio cable",
+        f"[green]✓ {cable_check.label}[/green]"
+        if cable_check.ok
+        else f"[yellow]⚠ {cable_check.label} — {cable_check.hint} (voice only)[/yellow]",
+    )
 
     # Watermark removal template (Sprint 15) — show whether a captured
     # template exists and is loadable, so users know if --remove-watermark
@@ -1466,33 +752,16 @@ def _import_ok(name: str) -> str:
         return f"[red]✗ {err}[/red]"
 
 
-def _torch_cuda_label() -> str:
-    """Return a doctor-row label for torch's CUDA backend.
+def _audio_label() -> str:
+    """sounddevice + PortAudio, which the voice changer needs. Missing PortAudio
+    raises OSError (not ImportError) on Linux, so catch broadly."""
+    try:
+        import sounddevice  # type: ignore[import-not-found]
 
-    On NVIDIA boxes: green if torch built with CUDA (and the GPU is
-    visible), red with an explicit fix hint otherwise. On macOS / non-
-    NVIDIA Linux: dim "n/a" — CPU torch is correct.
-    """
-    if shutil.which("nvidia-smi") is None:
-        # No NVIDIA GPU on this box; CPU torch is the right answer.
-        return "[dim]n/a (no NVIDIA GPU)[/dim]"
-    try:
-        import torch  # type: ignore[import-not-found]
-    except ImportError:
-        return "[dim]not installed (run `swap voices install`)[/dim]"
-    try:
-        if not torch.cuda.is_available():
-            return (
-                "[red]✗ CPU-only torch on a CUDA-capable machine — "
-                "run `swap voices repair`[/red]"
-            )
-        try:
-            name = torch.cuda.get_device_name(0)
-        except Exception:  # noqa: BLE001
-            name = "CUDA device"
-        return f"[green]✓ {name}[/green]"
-    except Exception as err:  # noqa: BLE001
-        return f"[red]✗ {err}[/red]"
+        return f"[green]✓ {sounddevice.get_portaudio_version()[1]}[/green]"
+    except Exception as err:  # doctor must never crash
+        hint = " — sudo apt install libportaudio2" if sys.platform.startswith("linux") else ""
+        return f"[yellow]⚠ unavailable ({err}){hint}[/yellow]"
 
 
 def _tcl_tk_label() -> str:

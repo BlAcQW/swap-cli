@@ -70,11 +70,25 @@ class RunOptions:
     # Optional callback handed the live Display once created, so the macOS GUI
     # can read frames (latest_frame()) to drive the window + watermark capture.
     on_display_ready: Callable[[Any], None] | None = None
-    # Voice cloning (optional, sprint 13). All None = video-only, current behavior.
-    # When all three are set, run_session will spin a parallel voice task in 13b.
-    reference_voice: str | None = None  # voice id (library) or path to WAV/MP3
-    microphone_device: int | None = None  # sounddevice mic index
+    # Voice changer (optional). reference_voice=None = video only. Otherwise it
+    # is a voice id assigned to this licence (from /api/cli/voice/list); each
+    # phrase is converted by our server and played into voice_output_device.
+    reference_voice: str | None = None
+    voice_name: str = ""  # display name, for status messages only
+    microphone_device: int | None = None  # sounddevice mic index (None = default)
     voice_output_device: int | None = None  # virtual cable index for routing
+    voice_remove_noise: bool = False
+    # Called with each new VoiceWallet as phrases are charged, so a UI can keep
+    # the voice balance live. Runs on the session's asyncio thread.
+    on_voice_wallet: Callable[[Any], None] | None = None
+    # Keep lips in step with the changed voice: each phrase plays
+    # voice_sync_delay seconds after it was spoken and the virtual camera is
+    # held back to match (the preview stays live). Only while voice runs.
+    voice_sync: bool = False
+    voice_sync_delay: float = 5.0
+    voice_sync_offset: float = 0.0  # seconds, positive = video later
+    # Live fine-tune (the GUI slider); overrides voice_sync_offset when set.
+    voice_sync_offset_live: Callable[[], float] | None = None
     # Sprint 14k: also push Decart frames to the OBS Virtual Camera driver
     # so video-call apps see the deepfake as a camera device. Default off
     # so legacy users / CI without the driver aren't surprised.
@@ -318,6 +332,10 @@ async def run_session(opts: RunOptions) -> None:
 
     running_loop.set_exception_handler(_quiet_loop_exceptions)
     voice_track: Any = None  # populated by _maybe_start_voice if opts say so
+    # Read by the Display every frame: holds the virtual camera back while the
+    # voice changer runs in sync mode (0 before it starts and after it stops).
+    voice_box: list[Any] = [None]
+    video_delay = _video_delay_for(opts, voice_box)
 
     # Hand the caller a thread-safe stop function. The GUI's Stop button
     # calls this from the tk main thread; we schedule quit_event.set() on
@@ -367,6 +385,7 @@ async def run_session(opts: RunOptions) -> None:
                 show_window=opts.show_preview_window,
                 on_display_ready=opts.on_display_ready,
                 on_first_frame=_on_first_frame,
+                video_delay=video_delay,
             ),
             notify=notify,
             quit_event=quit_event,
@@ -394,10 +413,10 @@ async def run_session(opts: RunOptions) -> None:
 
         notify("Connected · waiting for first frame…")
 
-        # Sprint 13b: voice cloning runs as a parallel asyncio task in the
-        # same loop. If it fails, video continues — voice failures don't
-        # take the session down.
+        # The voice changer runs as a parallel asyncio task in the same loop. If
+        # it fails, video continues — voice failures don't take the session down.
         voice_track = await _maybe_start_voice(opts, notify)
+        voice_box[0] = voice_track
 
         await quit_event.wait()
         print()  # newline after the tick line
@@ -430,38 +449,76 @@ async def run_session(opts: RunOptions) -> None:
 
 
 async def _maybe_start_voice(opts: RunOptions, notify: Callable[[str], None]) -> Any:
-    """Spin a parallel voice cloning track if the user opted in.
+    """Start the voice changer alongside the video if the user picked a voice.
 
-    Returns the started VoiceTrack (so run_session can stop it on cleanup),
-    or None if voice was off / unavailable. All failures are caught and
-    surfaced via notify — voice issues never kill the video session.
+    Returns the started VoiceTrack (so run_session can stop it on cleanup), or
+    None when voice is off or can't start. Never raises: voice problems are
+    reported through notify and the video session carries on regardless.
     """
-    if not (opts.reference_voice and opts.microphone_device is not None):
+    if not opts.reference_voice:
+        return None
+    if opts.voice_output_device is None:
+        # Playing the changed voice through the speakers would reach the room,
+        # not the call — and still spend voice minutes. Don't start at all.
+        notify(
+            "Voice off — no virtual audio cable found. Install VB-Cable (Windows) "
+            "or BlackHole (Mac) and pick it as the voice output."
+        )
         return None
     try:
-        from . import config as _config
-        from . import voice_library, voice_track as voice_track_mod
+        from . import voice_track as voice_track_mod
 
-        target = voice_library.find_voice(opts.reference_voice)
-        if target is None:
-            notify(f"Voice: '{opts.reference_voice}' not found in library.")
-            return None
-        cfg = _config.load()
         track = voice_track_mod.VoiceTrack(
             voice_track_mod.VoiceTrackOptions(
-                voice=target,
+                voice_id=opts.reference_voice,
+                voice_name=opts.voice_name,
                 microphone_device=opts.microphone_device,
                 output_device=opts.voice_output_device,
-                engine_name=cfg.voice_engine,
+                remove_noise=opts.voice_remove_noise,
+                sync_delay=_sync_delay(opts),
             )
         )
-        track.start(on_status=notify)
-        notify(f"Voice: started ({target.name})")
+        track.start(on_status=notify, on_wallet=opts.on_voice_wallet)
         return track
-    except Exception as err:  # noqa: BLE001
-        notify(f"Voice: disabled ({err})")
+    except Exception as err:  # voice must never stop the video
+        notify(f"Voice off — couldn't start ({err})")
         print(f"[runtime] voice failed to start: {err}", flush=True)
         return None
+
+
+def _sync_delay(opts: RunOptions) -> float | None:
+    """The voice delay D when voice runs in sync with video, else None."""
+    if not (opts.voice_sync and opts.reference_voice and opts.voice_output_device is not None):
+        return None
+    from .config import clamp_sync_delay
+
+    return clamp_sync_delay(opts.voice_sync_delay)
+
+
+def _video_delay_for(opts: RunOptions, voice_box: list[Any]) -> Callable[[], float] | None:
+    """How long the virtual camera holds frames back, read per frame.
+
+    max(0, D - engine latency + offset) while the voice track is alive, 0
+    otherwise — so video is never delayed without a voice to wait for. None
+    when sync is off: the Display then behaves exactly as before.
+    """
+    delay = _sync_delay(opts)
+    if delay is None:
+        return None
+    from .config import clamp_sync_offset
+    from .video_delay import video_hold
+
+    engine = opts.provider
+
+    def _hold() -> float:
+        track = voice_box[0]
+        if track is None or track.finished:
+            return 0.0
+        live = opts.voice_sync_offset_live
+        offset = live() if live is not None else opts.voice_sync_offset
+        return video_hold(delay, engine, clamp_sync_offset(offset))
+
+    return _hold
 
 
 # Mutable container so the on_remote_stream callback can hand the display
@@ -554,6 +611,7 @@ def _on_remote_stream(
     show_window: bool = True,
     on_display_ready: Callable[[Any], None] | None = None,
     on_first_frame: Callable[[], None] | None = None,
+    video_delay: Callable[[], float] | None = None,
 ) -> None:
     record_path = record if record is not None else None
     if record is not None and not record.is_absolute():
@@ -571,6 +629,7 @@ def _on_remote_stream(
         watermark_enabled=watermark_enabled,
         show_window=show_window,
         on_first_frame=on_first_frame,
+        video_delay=video_delay,
     )
     disp.start()
     display_box[0] = disp

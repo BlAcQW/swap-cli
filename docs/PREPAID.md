@@ -40,8 +40,8 @@ You do **not** need a Decart or fal API key in managed mode.
 
 **You do NOT need (managed mode):**
 - ❌ Any Decart / fal **API key** — compute is included in your minutes.
-- ❌ **ffmpeg** or a virtual audio cable — those are only for the optional
-  voice feature, not face swap.
+- ❌ A virtual audio cable — that's only for the optional voice changer,
+  not face swap.
 
 **Two Windows heads-ups for the `.exe`:**
 - On first open, **SmartScreen** may say *“Windows protected your PC”* → click

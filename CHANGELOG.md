@@ -5,6 +5,51 @@ All notable changes to swap-cli.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **New voice changer.** Pick one of the voices set up for your licence, speak
+  normally, and the call hears that voice. Each phrase is changed on our server
+  and played into your virtual audio cable a moment after you finish speaking.
+  No graphics card, no big download, no voice files to manage.
+- **Voice minutes.** Voice now has its own prepaid balance, separate from your
+  video credit. Each phrase is charged for its real length; a phrase that fails is
+  not charged. Voice minutes expire 30 days after your last voice voucher, and
+  every new voice voucher moves that date for the whole balance. The app shows
+  it as, for example, "Voice: 18 min left · expires 14 Jan".
+- **Vouchers say what they added**, for example "Added 20 min of voice". Video
+  credit and voice minutes are both shown in the main window, in ⚙ Settings,
+  and with the new `swap balance` command.
+- **The voice-only window (`swap gui --voice`) now checks your licence** like the
+  main window, and needs voice minutes to start. It has its own voucher box.
+- **Lips stay in sync with the changed voice.** When the voice changer runs
+  with video, the video sent to the call is held back so it lines up with your
+  changed voice: everyone on the call sees and hears you about 5 seconds late.
+  Your own preview stays live. A slider under Voice fine-tunes it during a call;
+  `swap gui --voice-sync-delay SECONDS` (2–10) changes the delay and
+  `swap gui --no-voice-sync` turns it off. The app tells you if the voice keeps
+  arriving late for the video.
+
+### Removed
+
+- Voice cloning on your own computer (the RVC voices, `swap voices install`,
+  `add`, `remove`, `catalog`, `download`, `engine`, `fast`, `repair` and
+  `test`). Voices are now set up for you by support — contact us to get one.
+  `swap voices list` shows the voices on your licence.
+
+### Notes
+
+- While a phrase is being changed, the call hears silence — never your real
+  voice. If a phrase can't be changed, it is skipped and you see a notice.
+- If voice stops (minutes used up, the voice service busy), the video session
+  keeps going.
+- **Test voice** plays one sentence back through your speakers and uses voice
+  minutes.
+- You still need a virtual audio cable for calls: VB-Cable on Windows,
+  BlackHole on macOS. On Linux, install `libportaudio2`.
+- Older apps can't redeem voice vouchers; they are asked to update first.
+
 ## [0.1.13] — 2026-12-12
 
 ### Fixed

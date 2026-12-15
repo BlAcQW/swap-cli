@@ -72,6 +72,35 @@ _REASON_TEXT = {
         "already activated on the maximum number of machines for this licence. "
         "Remove an old machine (or ask support to), then try again"
     ),
+    "app_update_required": (
+        "this voucher needs a newer swap-cli — update the app "
+        "(download the latest .exe, or `pip install -U swap-cli`), then redeem again"
+    ),
+    # Voice changer (/api/cli/voice/*). The video session is never affected.
+    "invalid_input": "that bit of speech couldn't be converted, so it was skipped",
+    "voice_not_assigned": (
+        "that voice is no longer on your licence — pick another voice from the list"
+    ),
+    "no_voices_assigned": (
+        "no voice has been set up for your licence yet — contact support to get one"
+    ),
+    "insufficient_voice_credit": (
+        "your voice minutes have run out — redeem a voice voucher to top up"
+    ),
+    "voice_credit_expired": (
+        "your voice minutes have expired — redeem a voice voucher to top up"
+    ),
+    "voice_busy": (
+        "voice is already busy on this licence (another device?) — that phrase was skipped"
+    ),
+    "voice_engine_busy": "the voice service is busy right now — that phrase was skipped",
+    "voice_missing": "your voice was removed — contact support to set it up again",
+    "voice_unavailable": (
+        "the voice service is unavailable right now — try again later, "
+        "or contact support if it keeps happening"
+    ),
+    "network": "couldn't reach the server — check your internet connection",
+    "timeout": "the server took too long to answer — that phrase was skipped",
 }
 
 _HTTP_TEXT = {

@@ -13,12 +13,21 @@
 #     swap_cli.gui.launch() prints the traceback and pauses. A console window
 #     lets the user screenshot that error instead of the window vanishing.
 #     Flip to False once the build is proven in the field.
-#   * The `voice` extra (torch/torchaudio/librosa/… ~3 GB) is never part of the
-#     base install, so it is excluded explicitly as a guard — the exe stays lean.
+#   * The voice changer needs sounddevice + its bundled PortAudio DLL
+#     (_sounddevice_data/portaudio-binaries/libportaudio64bit.dll). Both are
+#     collected explicitly below — without the DLL, `import sounddevice` fails
+#     inside the exe and voice silently stops working. `swap-cli.exe --self-test`
+#     (run by the build workflow) proves the DLL made it in.
+#   * The old local voice-cloning stack (torch/torchaudio/librosa, ~3 GB) is
+#     gone, but stays excluded as a guard in case a build machine has it.
 
 import os
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+)
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, os.pardir))
 
@@ -44,15 +53,24 @@ hiddenimports = (
     + collect_submodules("pyvirtualcam")
     + collect_submodules("websockets")
     + ["pygrabber", "pygrabber.dshow_graph"]
+    # Voice changer: sounddevice loads PortAudio through cffi at import time.
+    + ["sounddevice", "_sounddevice_data", "_cffi_backend"]
 )
 
-# Voice stack is opt-in only and must never be dragged into the exe.
+# PortAudio for sounddevice. The Windows wheel ships it inside the
+# `_sounddevice_data` package; collect_dynamic_libs keeps the
+# `_sounddevice_data/portaudio-binaries/` layout sounddevice looks in. (The
+# pyinstaller-hooks-contrib sounddevice hook does the same; collecting it here
+# too means the build doesn't silently depend on that hook's version.)
+binaries = collect_dynamic_libs("_sounddevice_data")
+
+# Never drag a heavy ML stack into the exe if the build machine happens to
+# have one installed.
 excludes = [
     "torch",
     "torchaudio",
     "librosa",
     "soundfile",
-    "sounddevice",
     "huggingface_hub",
 ]
 
@@ -61,7 +79,7 @@ block_cipher = None
 a = Analysis(
     [os.path.join(SPECPATH, "entry_gui.py")],
     pathex=[os.path.join(ROOT, "src")],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

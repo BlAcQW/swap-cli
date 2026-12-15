@@ -1,12 +1,9 @@
-"""Audio output routing for voice track.
+"""Audio device picking for the voice changer.
 
-Picks where the converted voice goes:
-- A virtual audio cable device (BlackHole / VB-Cable / pulse-loopback)
-  so Zoom/OBS/Discord can pick it up as a microphone source.
-- Optionally also playback through default speakers for self-monitoring.
-
-Streaming output itself happens in voice_track._loop. This module hosts
-the helpers the GUI/runtime use to pick the right device for the user.
+The changed voice goes to a virtual audio cable (BlackHole / VB-Cable /
+pulse-loopback) so Zoom/Meet/Discord can pick it up as a microphone. Streaming
+itself happens in voice_track; this module hosts the helpers the GUI/CLI/runtime
+use to pick the right devices for the user.
 """
 
 from __future__ import annotations
@@ -70,12 +67,12 @@ def list_audio_devices() -> tuple[list[dict], list[dict]]:
     """Return (input_devices, output_devices) by querying sounddevice.
 
     Each device dict carries at least: index, name, max_input_channels,
-    max_output_channels, default_samplerate. Returns ([], []) if
-    sounddevice isn't installed (i.e. user hasn't run `swap voices install`).
+    max_output_channels, default_samplerate. Returns ([], []) if audio isn't
+    available (sounddevice missing, or PortAudio not installed on Linux).
     """
     try:
         import sounddevice as sd  # type: ignore[import-not-found]
-    except ImportError:
+    except (ImportError, OSError):
         return [], []
 
     inputs: list[dict] = []
@@ -88,7 +85,7 @@ def list_audio_devices() -> tuple[list[dict], list[dict]]:
                 inputs.append(entry)
             if int(dev.get("max_output_channels", 0)) > 0:
                 outputs.append(entry)
-    except Exception as err:  # noqa: BLE001
+    except Exception as err:  # a device query must never crash the caller
         print(f"[voice_router] device query failed: {err}", flush=True)
     return inputs, outputs
 
@@ -151,3 +148,23 @@ def pick_input_device(preferred_index: int | None = None) -> dict | None:
     if real_inputs:
         return real_inputs[0]
     return inputs[0]
+
+
+def resolve_voice_devices(
+    mic: int | None = None,
+    output: int | None = None,
+) -> tuple[int | None, int | None]:
+    """Pick mic + virtual cable indices, falling back to auto-detect.
+
+    Returns (mic_index, output_index). mic None = the system default mic;
+    output None = no virtual cable found (live voice can't start without one).
+    """
+    mic_idx = mic
+    if mic_idx is None:
+        picked = pick_input_device(None)
+        mic_idx = int(picked["index"]) if picked else None
+    out_idx = output
+    if out_idx is None:
+        picked = pick_output_device(None)
+        out_idx = int(picked["index"]) if picked else None
+    return mic_idx, out_idx

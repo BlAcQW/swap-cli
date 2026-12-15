@@ -68,8 +68,7 @@ recording to a file or for the preview window.
 
 | Item | Download | What it's for |
 |---|---|---|
-| ffmpeg | [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) / `brew install ffmpeg` | Voice cloning; non-WAV audio |
-| Virtual audio cable | [VB-Cable](https://vb-audio.com/Cable/) / `brew install blackhole-2ch` | Routing cloned voice into calls |
+| Virtual audio cable | [VB-Cable](https://vb-audio.com/Cable/) / `brew install blackhole-2ch` | Voice changer: routing the changed voice into calls |
 
 ---
 
@@ -106,8 +105,7 @@ python -m swap_cli --help
 >
 > ```bash
 > brew install python@3.11 python-tk@3.11        # GUI needs Tcl/Tk ≥ 8.6.9
-> xcode-select --install                          # git + C compiler (voice)
-> brew install blackhole-2ch                      # voice routing (optional)
+> brew install blackhole-2ch                      # voice changer routing (optional)
 > # Then download OBS Studio for the virtual camera driver:
 > #   https://obsproject.com/download
 > pip install swap-cli
@@ -266,7 +264,39 @@ Press **Q** in the preview window or **Ctrl-C** in the terminal to stop.
 - **Network**: ~2–3 Mbps up + down per stream
 - **Privacy**: every frame stays between your laptop and Decart.
   swap-cli phones home **once per launch** for license validation —
-  no camera frames, no audio, ever leave your machine via us.
+  no camera frames leave your machine via us. Audio only does if you
+  turn on the voice changer (see below).
+
+---
+
+## Voice changer (optional)
+
+Speak normally and the other side of the call hears one of the voices assigned
+to your licence. Voices are set up for you by support — there's no cloning in
+the app. Each phrase you say is sent to our server, changed, and played into a
+**virtual audio cable** (VB-Cable on Windows, BlackHole on macOS); pick that
+cable as the microphone in Zoom / Meet / Discord.
+
+- **Voice minutes** are a separate prepaid balance from video credit. Each
+  phrase is charged for its real length, and a phrase that fails is refunded.
+  Voice minutes expire 30 days after your last voice voucher (each new voucher
+  resets the date for the whole balance).
+- It works phrase by phrase: you'll hear your changed voice a moment after you
+  finish a sentence. While a phrase is being changed, the call hears silence —
+  never your real voice. A phrase that can't be changed is skipped.
+- Turn it on under **Voice** in the GUI, or run the voice alone with
+  `swap gui --voice` / `swap voice --voice NAME`. **Test voice** plays one
+  sentence back through your speakers (it uses voice minutes too).
+- If voice stops (minutes ran out, the service is busy), the video keeps going.
+- **Lip sync (on by default).** A changed phrase is ready a few seconds after
+  you say it, so swap holds the call's video back by the same amount, like a TV
+  broadcast delay: everyone on the call sees *and* hears you about 5 seconds
+  late, in sync. Your own preview window (and any recording) stays live. Fine-tune
+  with the slider under **Voice** while on a call ("voice early" / "voice
+  late"); if swap says voice is arriving late, raise the delay with
+  `swap gui --voice-sync-delay 7`. Turn it off with the switch or
+  `swap gui --no-voice-sync` (voice then plays as soon as it's ready, ahead of
+  your lips' timing on video). The voice-only window has no video, so no delay.
 
 ---
 
@@ -320,8 +350,13 @@ Your fal/Decart dashboard shows the running tally. We're never in that loop.
 | `swap setup` | Save your license key (backend key goes in ⚙ Settings) |
 | `swap config` | Show current config (keys redacted) |
 | `swap doctor` | Verify camera, network, license, deps |
-| `swap gui` | Launch the desktop GUI |
+| `swap gui` | Launch the desktop GUI (`--voice` for the voice-only window; `--no-voice-sync`, `--voice-sync-delay S` for lip sync) |
 | `swap run` | Start a realtime session from the terminal |
+| `swap balance` | Show video credit and voice minutes |
+| `swap redeem CODE` | Redeem a video or voice voucher |
+| `swap voices list` | Voices assigned to your licence + voice minutes |
+| `swap voices devices` | Microphones and outputs (find your virtual cable) |
+| `swap voice --voice NAME` | Voice changer only, from the terminal |
 | `swap version` | Print version |
 
 ---
@@ -356,14 +391,31 @@ sudo apt install python3-tk    # Debian/Ubuntu
 sudo dnf install python3-tkinter  # Fedora
 ```
 
+**`audio (voice) ⚠ unavailable` in doctor on Linux**
+
+The voice changer needs the PortAudio library (Windows and macOS get it with
+the app):
+
+```bash
+sudo apt install libportaudio2    # Debian/Ubuntu
+sudo dnf install portaudio        # Fedora
+```
+
+**Voice changer: the call hears nothing**
+
+- Pick the virtual cable's *output* side as the microphone in the call app
+  (`CABLE Output` for VB-Cable, `BlackHole 2ch` on macOS); swap plays into its
+  input side. `swap voices devices` shows which device swap will use.
+- You hear your changed voice only after you finish a phrase — pause briefly.
+- Check your voice minutes with `swap balance`.
+
 ---
 
 ## macOS compatibility
 
 The base install (`pip install swap-cli`) works cleanly on both Apple Silicon
 and Intel Macs — every base dependency has a pre-built arm64 wheel, no
-compilation needed. The differences are concentrated in the optional voice
-features.
+compilation needed.
 
 | Feature | macOS support |
 |---|---|
@@ -371,10 +423,7 @@ features.
 | `swap gui` (customtkinter window) | ⚠️ Needs Tcl/Tk ≥ 8.6.9 — system Python's 8.5.9 won't work; use python.org or `brew install python-tk@3.11` |
 | Virtual camera output → Zoom / Meet / Discord | ✅ Works via OBS Virtual Camera (install OBS Studio once) |
 | Virtual camera output → WhatsApp Desktop | ✅ Windows only, via the DroidCam drivers — OBS's camera is refused by WhatsApp |
-| `swap voices add` (one-shot reference voice extraction) | ✅ Works on CPU, ~5 s per add |
-| Live RVC voice streaming on **Apple Silicon** | ⚠️ CPU-only — too slow for real-time conversation; doctor reports honestly |
-| Live RVC voice streaming on **Intel Mac** | ❌ Unsupported (no NVIDIA, no usable CPU path) |
-| First-time voice install (`swap voices install`) | ⚠️ Needs Xcode CLT for `git` + C compiler (`xcode-select --install`) |
+| Voice changer | ✅ Works — voices are changed on our server, no local GPU needed |
 | Audio routing into Zoom/Meet | ✅ BlackHole (`brew install blackhole-2ch`) |
 
 ### macOS install (one-time setup)
@@ -386,7 +435,7 @@ brew install python@3.11 python-tk@3.11
 # 2. Xcode Command Line Tools (git + C compiler)
 xcode-select --install
 
-# 3. Optional: virtual audio cable for voice routing into Zoom/Meet
+# 3. Optional: virtual audio cable for the voice changer (Zoom/Meet)
 brew install blackhole-2ch
 
 # 4. Optional: OBS Studio for the virtual camera driver
@@ -405,11 +454,6 @@ if they're not.
 
 ### What does NOT work well on macOS yet
 
-- **Live voice on Apple Silicon** — RVC streaming is GPU-bound; Apple's
-  MPS path is broken upstream for fairseq (the model loader). On M-series
-  CPUs you'll get ~4–6× real-time speed which is too slow for live
-  conversation. Voice add/extract still works fine.
-- **Live voice on Intel Mac** — no GPU path at all.
 - **FaceTime / iOS apps** — Apple sandboxes virtual cameras for those.
   Zoom / Meet / Discord / browsers see "OBS Virtual Camera" normally.
 
@@ -431,6 +475,9 @@ Your machine ID stays stable so you don't burn a slot on the seat cap.
 - Your **backend API key** (fal or Decart) never leaves your machine.
 - License validation pings `swap.storelygh.com` once per launch with
   a hashed machine ID. No camera frames, no IP geolocation, no analytics.
+- **Voice changer only:** while it's on, each phrase you speak is sent to
+  `swap.storelygh.com` to be changed into your chosen voice by our voice
+  provider, and the changed audio comes back. Nothing is sent while it's off.
 - Generated frames stay on your machine unless you opt in to recording.
 
 ---

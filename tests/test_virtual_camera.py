@@ -203,18 +203,18 @@ def _make_fake_path(*, exists: bool, rglob_matches: list | None = None) -> type:
 def test_obs_vcam_check_handles_missing(monkeypatch) -> None:
     """When NEITHER the driver nor pyvirtualcam are present, the check
     fails with a hint that mentions both fixes."""
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "win32")
+    monkeypatch.setattr(driver_checks.sys, "platform", "win32")
     # OBS install roots don't exist; rglob never runs.
     monkeypatch.setattr(
-        voice_prereq, "Path", _make_fake_path(exists=False, rglob_matches=[])
+        driver_checks, "Path", _make_fake_path(exists=False, rglob_matches=[])
     )
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: None
+        driver_checks.importlib.util, "find_spec", lambda name: None
     )
 
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is False
     assert check.hint is not None
     h = check.hint.lower()
@@ -225,20 +225,20 @@ def test_obs_vcam_check_handles_missing(monkeypatch) -> None:
 def test_obs_vcam_driver_present_but_pyvcam_missing(monkeypatch) -> None:
     """User has OBS installed (rglob finds the DLL) but didn't reinstall
     swap-cli after the 14k dep bump. Hint points at `pip install`."""
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "win32")
+    monkeypatch.setattr(driver_checks.sys, "platform", "win32")
     # OBS root exists AND rglob returns at least one DLL match.
     monkeypatch.setattr(
-        voice_prereq,
+        driver_checks,
         "Path",
         _make_fake_path(exists=True, rglob_matches=["fake-dll-path"]),
     )
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: None
+        driver_checks.importlib.util, "find_spec", lambda name: None
     )
 
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is False
     assert "pyvirtualcam" in check.label.lower()
     assert "pip install" in (check.hint or "").lower()
@@ -247,17 +247,17 @@ def test_obs_vcam_driver_present_but_pyvcam_missing(monkeypatch) -> None:
 def test_obs_vcam_pyvcam_present_but_driver_missing(monkeypatch) -> None:
     """Dev environment with pip dep but no OBS install. Hint points at
     the OBS Studio installer."""
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "win32")
+    monkeypatch.setattr(driver_checks.sys, "platform", "win32")
     monkeypatch.setattr(
-        voice_prereq, "Path", _make_fake_path(exists=False, rglob_matches=[])
+        driver_checks, "Path", _make_fake_path(exists=False, rglob_matches=[])
     )
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: object()
+        driver_checks.importlib.util, "find_spec", lambda name: object()
     )
 
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is False
     assert "driver missing" in check.label.lower() or "obs" in check.label.lower()
     assert "obsproject" in (check.hint or "").lower()
@@ -265,19 +265,19 @@ def test_obs_vcam_pyvcam_present_but_driver_missing(monkeypatch) -> None:
 
 def test_obs_vcam_both_present(monkeypatch) -> None:
     """Happy path: driver + pyvirtualcam both there → ok=True."""
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "win32")
+    monkeypatch.setattr(driver_checks.sys, "platform", "win32")
     monkeypatch.setattr(
-        voice_prereq,
+        driver_checks,
         "Path",
         _make_fake_path(exists=True, rglob_matches=["fake-dll-path"]),
     )
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: object()
+        driver_checks.importlib.util, "find_spec", lambda name: object()
     )
 
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is True
     assert "ready" in check.label.lower()
 
@@ -288,37 +288,37 @@ def test_obs_vcam_finds_modern_layout(monkeypatch) -> None:
     regardless of layout."""
     from pathlib import PurePosixPath
 
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "win32")
+    monkeypatch.setattr(driver_checks.sys, "platform", "win32")
 
     modern_match = PurePosixPath(
         "C:/Program Files/obs-studio/data/obs-plugins/win-dshow/"
         "obs-virtualcam-module64.dll"
     )
     monkeypatch.setattr(
-        voice_prereq,
+        driver_checks,
         "Path",
         _make_fake_path(exists=True, rglob_matches=[modern_match]),
     )
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: object()
+        driver_checks.importlib.util, "find_spec", lambda name: object()
     )
 
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is True
 
 
 def test_obs_vcam_check_linux_soft_passes(monkeypatch) -> None:
     """On Linux we soft-pass the driver (v4l2loopback can be modprobed
     on demand) BUT still require pyvirtualcam. With both, ok=True."""
-    from swap_cli import voice_prereq
+    from swap_cli import driver_checks
 
-    monkeypatch.setattr(voice_prereq.sys, "platform", "linux")
+    monkeypatch.setattr(driver_checks.sys, "platform", "linux")
     monkeypatch.setattr(
-        voice_prereq.importlib.util, "find_spec", lambda name: object()
+        driver_checks.importlib.util, "find_spec", lambda name: object()
     )
-    check = voice_prereq._check_obs_vcam()
+    check = driver_checks.check_obs_vcam()
     assert check.ok is True
 
 

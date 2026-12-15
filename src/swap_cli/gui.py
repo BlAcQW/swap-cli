@@ -163,15 +163,13 @@ class SwapGUI(ctk.CTk):
         self._display: Any = None
         self._mac_preview_after_id: str | None = None
         self._mac_window_open = False
-        # Voice-only test state (no Decart). Independent of _session_thread.
-        self._voice_test_thread: threading.Thread | None = None
-        self._voice_test_loop: asyncio.AbstractEventLoop | None = None
-        self._voice_test_stop: Callable[[], None] | None = None
         self._status_var = tk.StringVar(value="Idle.")
         # Managed mode only. Cached so the Live guard can check credit
         # WITHOUT a network call — every other guard there is local, and a
         # round-trip on the tk main thread would freeze the window.
         self._credit_var = tk.StringVar(value="")
+        # Voice minutes — a separate wallet, shown under the video credit.
+        self._voice_credit_var = tk.StringVar(value="")
         self._credit_seconds: int | None = None
         # The mode the controls were drawn for. Read from the CACHED config, so
         # on a fresh install it's `byok` until the server says otherwise —
@@ -181,7 +179,7 @@ class SwapGUI(ctk.CTk):
         self._build_ui()
         self._refresh_cameras()
         self._refresh_status()
-        self._refresh_voice_section()
+        self._voice_panel.refresh()
 
         # Learn the licence's real mode now, not only when Live is clicked —
         # otherwise a prepaid key shows byok controls (and no voucher box)
@@ -491,78 +489,20 @@ class SwapGUI(ctk.CTk):
             command=self._refresh_cameras,
         ).grid(row=1, column=1)
 
-        # Voice section (Sprint 13b). Two states:
-        # - collapsed: single line with Off label + Enable… button → opens modal
-        # - expanded: library dropdown + mic dropdown when toggle ON
-        # Restored from config.voice_enabled at startup.
-        voice_row = ctk.CTkFrame(outer, fg_color="transparent")
-        voice_row.pack(fill="x", pady=(14, 0))
-        ctk.CTkLabel(
-            voice_row, text="Voice", anchor="w", font=ctk.CTkFont(size=11)
-        ).pack(anchor="w")
+        # Voice changer: voices assigned to the licence, voice minutes, Test.
+        from .gui_voice import VoicePanel
 
-        # Collapsed row (default state)
-        self._voice_collapsed_row = ctk.CTkFrame(voice_row, fg_color="transparent")
-        self._voice_collapsed_row.pack(fill="x")
-        ctk.CTkLabel(
-            self._voice_collapsed_row,
-            text="☐ Off · clone your voice (requires GPU)",
-            anchor="w",
-            text_color="#6b7280",
-        ).pack(side="left", fill="x", expand=True)
-        self._enable_voice_btn = ctk.CTkButton(
-            self._voice_collapsed_row,
-            text="Enable…",
-            width=86,
-            height=28,
-            corner_radius=6,
-            command=self._on_enable_voice,
+        self._voice_panel = VoicePanel(
+            outer,
+            schedule=lambda fn: self.after(0, fn),
+            set_status=self._status_var.set,
+            is_live=lambda: (
+                self._session_thread is not None and self._session_thread.is_alive()
+            ),
+            on_testing=lambda testing: self._live_btn.configure(
+                state="disabled" if testing else "normal"
+            ),
         )
-        self._enable_voice_btn.pack(side="right")
-
-        # Expanded row (hidden until voice is enabled)
-        self._voice_expanded_row = ctk.CTkFrame(voice_row, fg_color="transparent")
-        # not packed yet — _refresh_voice_section() shows it when voice is on
-        self._voice_var = tk.StringVar(value="(no voices found)")
-        self._voice_dropdown = ctk.CTkComboBox(
-            self._voice_expanded_row,
-            values=[],
-            variable=self._voice_var,
-            state="readonly",
-            height=30,
-        )
-        self._voice_dropdown.pack(fill="x", pady=(2, 4))
-        voice_actions = ctk.CTkFrame(self._voice_expanded_row, fg_color="transparent")
-        voice_actions.pack(fill="x")
-        self._voice_status_label = ctk.CTkLabel(
-            voice_actions,
-            text="On · cloning enabled",
-            anchor="w",
-            text_color="#10b981",
-        )
-        self._voice_status_label.pack(side="left", fill="x", expand=True)
-        self._test_voice_btn = ctk.CTkButton(
-            voice_actions,
-            text="Test voice",
-            width=92,
-            height=24,
-            corner_radius=6,
-            fg_color="#0ea5e9",
-            hover_color="#0284c7",
-            command=self._on_test_voice,
-        )
-        self._test_voice_btn.pack(side="right", padx=(0, 6))
-        self._disable_voice_btn = ctk.CTkButton(
-            voice_actions,
-            text="Disable",
-            width=72,
-            height=24,
-            corner_radius=6,
-            fg_color="#374151",
-            hover_color="#4b5563",
-            command=self._on_disable_voice,
-        )
-        self._disable_voice_btn.pack(side="right")
 
         # Action buttons row — lives in the pinned bottom bar so Live/Stop
         # stay visible regardless of scroll position.
@@ -609,6 +549,13 @@ class SwapGUI(ctk.CTk):
             textvariable=self._credit_var,
             anchor="w",
             text_color="#22c55e",
+            font=ctk.CTkFont(size=11),
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            status,
+            textvariable=self._voice_credit_var,
+            anchor="w",
+            text_color="#38bdf8",
             font=ctk.CTkFont(size=11),
         ).pack(fill="x")
 
@@ -922,30 +869,28 @@ class SwapGUI(ctk.CTk):
             # loop reads disp.latest_frame() to pump the cv2 window.
             self._display = disp
 
-        # Voice opts: only set when toggle is on AND a library/user voice is
-        # picked. We resolve the mic + virtual cable here using
-        # voice_router's auto-detect so the user doesn't have to pick from
-        # a sounddevice-numbered list — config remembers their last choice
-        # if they had one. None on any of these = video-only path.
-        voice_id = self._selected_voice_id() if cfg.voice_enabled else None
+        # Voice changer: only when it's on, a voice is picked and there are
+        # voice minutes. Mic + virtual cable come from voice_router's auto-detect
+        # (config remembers the last choice). Without a cable the runtime keeps
+        # voice off rather than spending minutes on audio nobody hears. Voice
+        # problems never block the video.
+        voice, voice_blocked = self._voice_panel.live_choice()
+        if voice_blocked:
+            _emit_status(f"Voice stays off: {voice_blocked}.")
         mic_device: int | None = None
         out_device: int | None = None
-        if voice_id:
+        if voice is not None:
             from . import voice_router
 
             mic = voice_router.pick_input_device(cfg.last_microphone)
-            mic_device = int(mic["index"]) if mic else 0  # fall back to default
+            mic_device = int(mic["index"]) if mic else None  # None = system default
             out = voice_router.pick_output_device(cfg.last_voice_output)
             out_device = int(out["index"]) if out else None
-            if out_device is None:
-                _emit_status(
-                    "Voice on, but no virtual audio cable detected — "
-                    "converted audio will be silent. Install BlackHole / VB-Cable."
-                )
-            # Persist for next launch.
-            from . import config as _config
-
-            _config.update(last_microphone=mic_device, last_voice_output=out_device)
+            config.update(
+                last_voice_id=voice.voice_id,
+                last_microphone=mic_device,
+                last_voice_output=out_device,
+            )
 
         opts = RunOptions(
             decart_api_key=cfg.decart_api_key or "",
@@ -961,9 +906,18 @@ class SwapGUI(ctk.CTk):
             # original behaviour — the Display owns the window on its own thread.
             show_preview_window=(sys.platform != "darwin"),
             on_display_ready=(_on_display_ready if sys.platform == "darwin" else None),
-            reference_voice=voice_id,
+            reference_voice=voice.voice_id if voice else None,
+            voice_name=voice.name if voice else "",
             microphone_device=mic_device,
             voice_output_device=out_device,
+            voice_remove_noise=cfg.voice_remove_noise,
+            on_voice_wallet=self._voice_panel.post_wallet,
+            # Hold the virtual camera back so lips match the changed voice; the
+            # slider's fine-tune is read live every frame.
+            voice_sync=cfg.voice_sync,
+            voice_sync_delay=cfg.voice_sync_delay,
+            voice_sync_offset=cfg.voice_sync_offset,
+            voice_sync_offset_live=lambda: self._voice_panel.sync.offset,
             virtual_camera=bool(self._vcam_var.get()) if hasattr(self, "_vcam_var") else True,
             vcam_backend=self._selected_vcam_backend(),
             remove_watermark=(
@@ -989,9 +943,6 @@ class SwapGUI(ctk.CTk):
             fal_api_key=cfg.fal_api_key or "",
         )
 
-        # Persist the voice id so next launch defaults to it.
-        if voice_id and voice_id != cfg.last_voice_id:
-            config.update(last_voice_id=voice_id)
         # Persist the watermark toggle so it sticks across launches.
         if hasattr(self, "_watermark_var"):
             wm_on = bool(self._watermark_var.get())
@@ -1031,6 +982,7 @@ class SwapGUI(ctk.CTk):
                 threading.Thread(
                     target=self._refresh_credit_async, daemon=True
                 ).start()
+                self.after(0, self._voice_panel.refresh)
 
         self._session_thread = threading.Thread(target=worker, daemon=True)
         self._session_thread.start()
@@ -1090,7 +1042,14 @@ class SwapGUI(ctk.CTk):
         except Exception:
             return
         self._credit_seconds = bal.seconds
-        self.after(0, lambda: self._credit_var.set(f"Credit: {bal.label}"))
+        self.after(0, lambda: self._show_balance(bal))
+
+    def _show_balance(self, bal: Any) -> None:
+        """Both wallets in the status bar. Main thread only."""
+        self._credit_var.set(bal.video_label)
+        self._voice_credit_var.set(bal.voice.label() if bal.voice is not None else "")
+        if bal.voice is not None:
+            self._voice_panel.show_wallet(bal.voice)
 
     def _check_license_async(self, force_online: bool = False) -> None:
         try:
@@ -1146,6 +1105,7 @@ class SwapGUI(ctk.CTk):
             # rather than bolting it on in the wrong place.
             self._credit_seconds = None
             self._credit_var.set("")
+            self._voice_credit_var.set("")
             self._status_var.set(
                 "⚠ This licence now uses your own API key — reopen swap to pick a provider."
             )
@@ -1217,201 +1177,6 @@ class SwapGUI(ctk.CTk):
             self._mac_window_open = False
         self._display = None
 
-    def _on_enable_voice(self) -> None:
-        """Open the Enable Voice modal: prereq check + guided install."""
-        modal = _EnableVoiceModal(self)
-        modal.grab_set()  # modal: blocks input on the main window
-
-    def _on_disable_voice(self) -> None:
-        """Turn voice off (sticky in config). Doesn't uninstall deps."""
-        from . import config as _config
-
-        _config.update(voice_enabled=False)
-        self._status_var.set("Voice: disabled.")
-        self._refresh_voice_section()
-
-    # ── Standalone voice test (no Decart, zero tokens) ─────────────────
-
-    def _on_test_voice(self) -> None:
-        """Toggle: start voice-only test if idle, stop if already running."""
-        if self._voice_test_thread is not None and self._voice_test_thread.is_alive():
-            self._stop_voice_test()
-            return
-        self._start_voice_test()
-
-    def _start_voice_test(self) -> None:
-        # Don't run while a full session is up — they'd both want the mic.
-        if self._session_thread is not None and self._session_thread.is_alive():
-            self._status_var.set("Stop the live session before testing voice.")
-            return
-
-        voice_id = self._selected_voice_id()
-        if not voice_id:
-            self._status_var.set("Pick a voice first.")
-            return
-
-        from . import voice_library, voice_router
-
-        target = voice_library.find_voice(voice_id)
-        if target is None:
-            self._status_var.set(f"Voice '{voice_id}' not found.")
-            return
-
-        mic = voice_router.pick_input_device(None)
-        mic_idx = int(mic["index"]) if mic else 0
-        out = voice_router.pick_output_device(None)
-        out_idx = int(out["index"]) if out else None
-
-        if out_idx is None:
-            cable = voice_router.virtual_cable_hint()
-            self._status_var.set(
-                f"No virtual audio cable detected. Install {cable.name} "
-                "to route the cloned voice to Zoom/Meet/OBS."
-            )
-            # We still run — gives the user a way to verify the model
-            # itself works even without routing.
-
-        def _emit(msg: str) -> None:
-            self.after(0, lambda m=msg: self._status_var.set(m))
-
-        cfg_for_engine = config.load()
-
-        async def _runner() -> None:
-            from .voice_track import VoiceTrack, VoiceTrackOptions
-
-            track = VoiceTrack(
-                VoiceTrackOptions(
-                    voice=target,
-                    microphone_device=mic_idx,
-                    output_device=out_idx,
-                    engine_name=cfg_for_engine.voice_engine,
-                    fast=cfg_for_engine.voice_fast,
-                )
-            )
-
-            # Expose a thread-safe stop function back to the tk thread.
-            loop = asyncio.get_running_loop()
-
-            def _request_stop() -> None:
-                loop.call_soon_threadsafe(stop_evt.set)
-
-            self._voice_test_stop = _request_stop
-            stop_evt = asyncio.Event()
-
-            track.start(on_status=_emit)
-            try:
-                await stop_evt.wait()
-            finally:
-                await track.stop()
-
-        def _worker() -> None:
-            print("[gui] voice test thread started", flush=True)
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._voice_test_loop = loop
-            try:
-                loop.run_until_complete(_runner())
-            except Exception as err:  # noqa: BLE001
-                import traceback
-
-                traceback.print_exc()
-                _emit(f"Voice test failed: {err}")
-            finally:
-                print("[gui] voice test thread exiting", flush=True)
-                loop.close()
-                self._voice_test_loop = None
-                self._voice_test_stop = None
-                self.after(0, self._voice_test_finished)
-
-        self._set_voice_testing(True)
-        _emit(f"Voice test: starting ({target.name})…")
-        self._voice_test_thread = threading.Thread(target=_worker, daemon=True)
-        self._voice_test_thread.start()
-
-    def _stop_voice_test(self) -> None:
-        if self._voice_test_stop is not None:
-            try:
-                self._voice_test_stop()
-            except Exception as err:  # noqa: BLE001
-                self._status_var.set(f"Voice test stop failed: {err}")
-                return
-        self._test_voice_btn.configure(state="disabled", text="Stopping…")
-
-    def _voice_test_finished(self) -> None:
-        self._set_voice_testing(False)
-        self._voice_test_thread = None
-        self._status_var.set("Voice test ended.")
-
-    def _set_voice_testing(self, testing: bool) -> None:
-        """Disable Live / Disable / dropdown while voice test is running."""
-        self._test_voice_btn.configure(
-            state="normal",
-            text="Stop test" if testing else "Test voice",
-            fg_color="#ef4444" if testing else "#0ea5e9",
-            hover_color="#dc2626" if testing else "#0284c7",
-        )
-        self._live_btn.configure(state="disabled" if testing else "normal")
-        self._disable_voice_btn.configure(state="disabled" if testing else "normal")
-        try:
-            self._voice_dropdown.configure(state="disabled" if testing else "readonly")
-        except Exception:
-            pass
-
-    def _refresh_voice_section(self) -> None:
-        """Show collapsed vs expanded voice UI based on config.voice_enabled."""
-        from . import config as _config
-
-        cfg = _config.load()
-        if cfg.voice_enabled:
-            # Hide collapsed row, show expanded with library dropdown.
-            try:
-                self._voice_collapsed_row.pack_forget()
-            except Exception:
-                pass
-            if not self._voice_expanded_row.winfo_ismapped():
-                self._voice_expanded_row.pack(fill="x", pady=(2, 0))
-            self._populate_voice_library(cfg.last_voice_id)
-        else:
-            try:
-                self._voice_expanded_row.pack_forget()
-            except Exception:
-                pass
-            if not self._voice_collapsed_row.winfo_ismapped():
-                self._voice_collapsed_row.pack(fill="x")
-
-    def _populate_voice_library(self, preferred_id: str | None) -> None:
-        from . import voice_library
-
-        voices = voice_library.load_all_voices()
-        if not voices:
-            self._voice_dropdown.configure(values=["(no voices found)"])
-            self._voice_var.set("(no voices found)")
-            return
-
-        labels = [self._format_voice_label(v) for v in voices]
-        self._voice_dropdown.configure(values=labels)
-        self._voice_label_to_id = {
-            self._format_voice_label(v): v.id for v in voices
-        }
-
-        # Restore previously selected voice if still present, else default to first.
-        chosen_label = labels[0]
-        if preferred_id:
-            for v, label in zip(voices, labels, strict=False):
-                if v.id == preferred_id:
-                    chosen_label = label
-                    break
-        self._voice_var.set(chosen_label)
-
-    @staticmethod
-    def _format_voice_label(voice) -> str:  # type: ignore[no-untyped-def]
-        suffix = "library" if voice.is_library else "custom"
-        return f"{voice.name} — {voice.description}  [{suffix}]"
-
-    def _selected_voice_id(self) -> str | None:
-        label_to_id = getattr(self, "_voice_label_to_id", {})
-        return label_to_id.get(self._voice_var.get())
-
     def _set_running(self, running: bool) -> None:
         if not running:
             # Session ended (stop / drop / error) → close the macOS preview loop.
@@ -1421,14 +1186,9 @@ class SwapGUI(ctk.CTk):
         self._select_face_btn.configure(state="disabled" if running else "normal")
         self._camera_dropdown.configure(state="disabled" if running else "readonly")
         self._tier_dropdown.configure(state="disabled" if running else "readonly")
-        self._enable_voice_btn.configure(state="disabled" if running else "normal")
-        try:
-            self._voice_dropdown.configure(state="disabled" if running else "readonly")
-            self._disable_voice_btn.configure(state="disabled" if running else "normal")
-            # Disable Test voice during a full live session — both grab the mic.
-            self._test_voice_btn.configure(state="disabled" if running else "normal")
-        except Exception:
-            pass
+        # Voice controls (incl. Test voice, which also needs the mic) lock too.
+        with suppress(Exception):
+            self._voice_panel.set_session_running(running)
 
     def _raise_to_front(self) -> None:
         """Flash the window topmost for one beat so it's visible at startup."""
@@ -1438,482 +1198,6 @@ class SwapGUI(ctk.CTk):
             self.after(200, lambda: self.attributes("-topmost", False))
             self.focus_force()
         except Exception:  # noqa: BLE001 — non-fatal cosmetic
-            pass
-
-
-class _EnableVoiceModal(ctk.CTkToplevel):
-    """Voice setup wizard. Shows prereq checks inline, lets user run install.
-
-    On success, sets config.voice_enabled = True and refreshes the parent
-    GUI's voice section so the library dropdown appears.
-    """
-
-    def __init__(self, parent: SwapGUI) -> None:
-        super().__init__(parent)
-        self._parent = parent
-        self.title("Enable voice cloning")
-        self.geometry("520x440")
-        self.resizable(False, False)
-        # Center over parent.
-        self.after(0, self._center_on_parent)
-
-        outer = ctk.CTkFrame(self, fg_color="transparent")
-        outer.pack(fill="both", expand=True, padx=20, pady=18)
-
-        ctk.CTkLabel(
-            outer,
-            text="Voice cloning prerequisites",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 6))
-
-        self._checks_frame = ctk.CTkFrame(outer, fg_color="#1f2937", corner_radius=8)
-        self._checks_frame.pack(fill="x", pady=(0, 10))
-        self._render_prereqs()
-
-        ctk.CTkLabel(
-            outer,
-            text=(
-                "Voice features add ~3 GB of CUDA-matched PyTorch + RVC stack.\n"
-                "You'll also need an RVC .pth model (download from weights.gg)\n"
-                "and a virtual audio cable (BlackHole on macOS, VB-Cable on Windows)."
-            ),
-            anchor="w",
-            justify="left",
-            text_color="#9ca3af",
-        ).pack(fill="x", pady=(0, 12))
-
-        self._status_var = tk.StringVar(value="")
-        ctk.CTkLabel(
-            outer,
-            textvariable=self._status_var,
-            anchor="w",
-            text_color="#10b981",
-        ).pack(fill="x")
-
-        # Action buttons
-        actions = ctk.CTkFrame(outer, fg_color="transparent")
-        actions.pack(fill="x", side="bottom", pady=(12, 0))
-        actions.columnconfigure((0, 1), weight=1, uniform="ev")
-
-        self._skip_btn = ctk.CTkButton(
-            actions,
-            text="Skip — keep video only",
-            command=self._on_skip,
-            height=36,
-            fg_color="#374151",
-            hover_color="#4b5563",
-        )
-        self._skip_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        self._continue_btn = ctk.CTkButton(
-            actions,
-            text="Continue",
-            command=self._on_continue,
-            height=36,
-            fg_color="#ec4899",
-            hover_color="#db2777",
-        )
-        self._continue_btn.grid(row=0, column=1, sticky="ew")
-
-    def _render_prereqs(self) -> None:
-        # Wipe and re-render — called after each step so the UI tracks state.
-        for child in self._checks_frame.winfo_children():
-            child.destroy()
-
-        from . import voice_prereq
-
-        result = voice_prereq.check_all()
-        self._latest_result = result
-
-        rows = [
-            ("GPU", result.gpu),
-            ("Voice deps (torch, rvc-python, fairseq)", result.deps_installed),
-            ("ffmpeg on PATH", result.ffmpeg),
-            ("Visual C++ Build Tools", result.build_tools),
-            ("Virtual audio cable", result.audio_cable),
-        ]
-        for title, check in rows:
-            row = ctk.CTkFrame(self._checks_frame, fg_color="transparent")
-            row.pack(fill="x", padx=10, pady=4)
-            ctk.CTkLabel(
-                row,
-                text="✓" if check.ok else "✗",
-                width=20,
-                text_color="#10b981" if check.ok else "#ef4444",
-                font=ctk.CTkFont(size=14, weight="bold"),
-            ).pack(side="left")
-            label_text = f"{title}: {check.label}"
-            if check.hint and not check.ok:
-                label_text += f"  → {check.hint}"
-            ctk.CTkLabel(
-                row,
-                text=label_text,
-                anchor="w",
-                justify="left",
-                wraplength=420,
-            ).pack(side="left", fill="x", expand=True)
-
-        # If GPU is blocked, replace the Continue button with a Got-it close.
-        if hasattr(self, "_continue_btn") and result.gpu_blocked:
-            self._continue_btn.configure(
-                text="Got it — keep video only",
-                command=self._on_skip,
-            )
-
-    def _center_on_parent(self) -> None:
-        try:
-            px = self._parent.winfo_x()
-            py = self._parent.winfo_y()
-            pw = self._parent.winfo_width()
-            ph = self._parent.winfo_height()
-            ww = 520
-            wh = 440
-            x = px + (pw - ww) // 2
-            y = py + (ph - wh) // 2
-            self.geometry(f"{ww}x{wh}+{max(0, x)}+{max(0, y)}")
-        except Exception:
-            pass
-
-    def _on_skip(self) -> None:
-        self.destroy()
-
-    def _on_continue(self) -> None:
-        # Disable buttons during install.
-        self._skip_btn.configure(state="disabled")
-        self._continue_btn.configure(state="disabled", text="Installing…")
-        self._status_var.set("Installing voice deps + downloading weights …")
-        self.update_idletasks()
-        # Run the install in a worker thread so the UI stays responsive.
-        threading.Thread(target=self._install_worker, daemon=True).start()
-
-    def _install_worker(self) -> None:
-        from . import config as _config
-        from . import voice_ops, voice_prereq
-
-        try:
-            pre = voice_prereq.check_all()
-            if not pre.deps_installed.ok:
-                ok = voice_ops.install_voice_deps()
-                if not ok:
-                    self._on_install_error("pip install failed")
-                    return
-            _config.update(voice_enabled=True)
-            self.after(0, self._on_install_done)
-        except Exception as err:  # noqa: BLE001
-            self.after(0, lambda e=err: self._on_install_error(str(e)))
-
-    def _on_install_done(self) -> None:
-        self._status_var.set("✓ Voice features ready.")
-        self._render_prereqs()
-        self._skip_btn.configure(state="normal", text="Close")
-        self._continue_btn.configure(text="Done", command=self._finish_and_close)
-        self._continue_btn.configure(state="normal")
-
-    def _on_install_error(self, msg: str) -> None:
-        self._status_var.set(f"✗ {msg}")
-        self._skip_btn.configure(state="normal", text="Close")
-        self._continue_btn.configure(state="normal", text="Retry", command=self._on_continue)
-
-    def _finish_and_close(self) -> None:
-        self._parent._refresh_voice_section()
-        self._parent._status_var.set("Voice: enabled. Pick a voice to use.")
-        self.destroy()
-
-
-class VoiceOnlyGUI(ctk.CTk):
-    """Stripped single-purpose window — voice cloning only, no face/camera/Decart.
-
-    Launched via `swap gui --voice`. Reuses VoiceTrack, voice_library,
-    voice_router. License + Decart-key checks are skipped: voice runs
-    locally and we trust the swap-cli install itself.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.title(f"swap voice {__version__}")
-        W, H = 460, 460
-        self.minsize(420, 420)
-        self.update_idletasks()
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        self.geometry(f"{W}x{H}+{max(0, (sw - W) // 2)}+{max(0, (sh - H) // 2)}")
-        self.after(0, self._raise_to_front)
-
-        self._track = None  # voice_track.VoiceTrack | None
-        self._track_thread: threading.Thread | None = None
-        self._track_loop: asyncio.AbstractEventLoop | None = None
-        self._track_stop: Callable[[], None] | None = None
-        self._status_var = tk.StringVar(value="Idle.")
-
-        self._build_ui()
-        self._refresh_devices()
-
-    # ── UI build ──────────────────────────────────────────────────────
-
-    def _build_ui(self) -> None:
-        outer = ctk.CTkFrame(self, fg_color="transparent")
-        outer.pack(fill="both", expand=True, padx=20, pady=18)
-
-        ctk.CTkLabel(
-            outer,
-            text="Voice clone · live",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
-        ctk.CTkLabel(
-            outer,
-            text=(
-                "Local-only voice transformation for calls. No video, no "
-                "Decart, zero token cost."
-            ),
-            anchor="w",
-            justify="left",
-            text_color="#6b7280",
-            wraplength=400,
-        ).pack(fill="x", pady=(0, 14))
-
-        # ① Reference voice
-        ctk.CTkLabel(
-            outer, text="① Reference voice", anchor="w", font=ctk.CTkFont(size=11)
-        ).pack(anchor="w")
-        self._voice_var = tk.StringVar(value="(no voices found)")
-        self._voice_dropdown = ctk.CTkComboBox(
-            outer, values=[], variable=self._voice_var, state="readonly", height=32
-        )
-        self._voice_dropdown.pack(fill="x", pady=(2, 14))
-
-        # ② Microphone
-        ctk.CTkLabel(
-            outer, text="② Microphone", anchor="w", font=ctk.CTkFont(size=11)
-        ).pack(anchor="w")
-        self._mic_var = tk.StringVar(value="(no mic found)")
-        self._mic_dropdown = ctk.CTkComboBox(
-            outer, values=[], variable=self._mic_var, state="readonly", height=32
-        )
-        self._mic_dropdown.pack(fill="x", pady=(2, 14))
-
-        # ③ Output (virtual cable)
-        out_row = ctk.CTkFrame(outer, fg_color="transparent")
-        out_row.pack(fill="x")
-        out_row.columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            out_row, text="③ Output (virtual cable)", anchor="w", font=ctk.CTkFont(size=11)
-        ).grid(row=0, column=0, sticky="w", columnspan=2)
-        self._output_var = tk.StringVar(value="(no output found)")
-        self._output_dropdown = ctk.CTkComboBox(
-            out_row, values=[], variable=self._output_var, state="readonly", height=32
-        )
-        self._output_dropdown.grid(row=1, column=0, sticky="ew", padx=(0, 8))
-        ctk.CTkButton(
-            out_row, text="↻", width=42, height=32, command=self._refresh_devices
-        ).grid(row=1, column=1)
-
-        # Action row
-        actions = ctk.CTkFrame(outer, fg_color="transparent")
-        actions.pack(fill="x", pady=(20, 0))
-        actions.columnconfigure((0, 1), weight=1, uniform="act")
-
-        self._start_btn = ctk.CTkButton(
-            actions,
-            text="▶ Start",
-            command=self._on_start,
-            height=44,
-            corner_radius=8,
-            fg_color="#10b981",
-            hover_color="#059669",
-        )
-        self._start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-
-        self._stop_btn = ctk.CTkButton(
-            actions,
-            text="Stop",
-            command=self._on_stop,
-            height=44,
-            corner_radius=8,
-            fg_color="#374151",
-            hover_color="#4b5563",
-            state="disabled",
-        )
-        self._stop_btn.grid(row=0, column=1, sticky="ew")
-
-        # Status bar
-        status = ctk.CTkFrame(outer, fg_color="transparent")
-        status.pack(fill="x", pady=(18, 0))
-        ctk.CTkLabel(
-            status,
-            textvariable=self._status_var,
-            anchor="w",
-            text_color="#9ca3af",
-        ).pack(side="left", fill="x", expand=True)
-
-    # ── Device discovery ──────────────────────────────────────────────
-
-    def _refresh_devices(self) -> None:
-        from . import voice_library, voice_router
-
-        # Voices
-        voices = voice_library.load_all_voices()
-        if voices:
-            self._voice_label_to_id = {self._fmt_voice(v): v.id for v in voices}
-            labels = list(self._voice_label_to_id.keys())
-            self._voice_dropdown.configure(values=labels)
-            self._voice_var.set(labels[0])
-        else:
-            self._voice_dropdown.configure(values=["(no voices found)"])
-            self._voice_var.set("(no voices found)")
-
-        # Mics + outputs (require sounddevice)
-        inputs, outputs = voice_router.list_audio_devices()
-
-        if inputs:
-            self._mic_label_to_idx = {
-                f"{d['name']} (#{d['index']})": int(d["index"]) for d in inputs
-            }
-            self._mic_dropdown.configure(values=list(self._mic_label_to_idx.keys()))
-            self._mic_var.set(next(iter(self._mic_label_to_idx)))
-        else:
-            self._mic_dropdown.configure(values=["(no mic found)"])
-            self._mic_var.set("(no mic found)")
-
-        if outputs:
-            self._out_label_to_idx = {
-                f"{d['name']} (#{d['index']})": int(d["index"]) for d in outputs
-            }
-            self._output_dropdown.configure(values=list(self._out_label_to_idx.keys()))
-            # Prefer auto-detected virtual cable.
-            cable = voice_router.detect_virtual_cable_in_devices(outputs)
-            if cable is not None:
-                self._output_var.set(f"{cable['name']} (#{cable['index']})")
-            else:
-                self._output_var.set(next(iter(self._out_label_to_idx)))
-        else:
-            self._output_dropdown.configure(values=["(no output found)"])
-            self._output_var.set("(no output found)")
-
-    @staticmethod
-    def _fmt_voice(voice) -> str:  # type: ignore[no-untyped-def]
-        suffix = "library" if voice.is_library else "custom"
-        return f"{voice.name} — {voice.description}  [{suffix}]"
-
-    def _selected_voice_id(self) -> str | None:
-        return getattr(self, "_voice_label_to_id", {}).get(self._voice_var.get())
-
-    def _selected_mic(self) -> int | None:
-        return getattr(self, "_mic_label_to_idx", {}).get(self._mic_var.get())
-
-    def _selected_output(self) -> int | None:
-        return getattr(self, "_out_label_to_idx", {}).get(self._output_var.get())
-
-    # ── Start / stop ─────────────────────────────────────────────────
-
-    def _on_start(self) -> None:
-        if self._track_thread is not None and self._track_thread.is_alive():
-            self._status_var.set("Already running.")
-            return
-        voice_id = self._selected_voice_id()
-        mic = self._selected_mic()
-        output = self._selected_output()
-
-        if not voice_id:
-            self._status_var.set("Pick a voice first.")
-            return
-        if mic is None:
-            self._status_var.set("Pick a microphone first.")
-            return
-
-        from . import voice_library
-
-        target = voice_library.find_voice(voice_id)
-        if target is None:
-            self._status_var.set(f"Voice '{voice_id}' not found.")
-            return
-
-        def _emit(msg: str) -> None:
-            self.after(0, lambda m=msg: self._status_var.set(m))
-
-        from . import config as _cfg_mod
-
-        cfg_for_engine = _cfg_mod.load()
-
-        async def _runner() -> None:
-            from .voice_track import VoiceTrack, VoiceTrackOptions
-
-            stop_evt = asyncio.Event()
-            loop = asyncio.get_running_loop()
-
-            def _request_stop() -> None:
-                loop.call_soon_threadsafe(stop_evt.set)
-
-            self._track_stop = _request_stop
-
-            track = VoiceTrack(
-                VoiceTrackOptions(
-                    voice=target,
-                    microphone_device=mic,
-                    output_device=output,
-                    engine_name=cfg_for_engine.voice_engine,
-                    fast=cfg_for_engine.voice_fast,
-                )
-            )
-            track.start(on_status=_emit)
-            try:
-                await stop_evt.wait()
-            finally:
-                await track.stop()
-
-        def _worker() -> None:
-            print("[voice-gui] worker started", flush=True)
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._track_loop = loop
-            try:
-                loop.run_until_complete(_runner())
-            except Exception as err:  # noqa: BLE001
-                import traceback
-
-                traceback.print_exc()
-                _emit(f"Failed: {err}")
-            finally:
-                print("[voice-gui] worker exiting", flush=True)
-                loop.close()
-                self._track_loop = None
-                self._track_stop = None
-                self.after(0, self._on_stopped)
-
-        self._set_running(True)
-        _emit(f"Starting ({target.name})…")
-        self._track_thread = threading.Thread(target=_worker, daemon=True)
-        self._track_thread.start()
-
-    def _on_stop(self) -> None:
-        if self._track_stop is not None:
-            try:
-                self._track_stop()
-            except Exception as err:  # noqa: BLE001
-                self._status_var.set(f"Stop failed: {err}")
-                return
-        self._stop_btn.configure(state="disabled", text="Stopping…")
-
-    def _on_stopped(self) -> None:
-        self._set_running(False)
-        self._track_thread = None
-        self._status_var.set("Stopped.")
-
-    def _set_running(self, running: bool) -> None:
-        self._start_btn.configure(state="disabled" if running else "normal")
-        self._stop_btn.configure(state="normal" if running else "disabled", text="Stop")
-        self._voice_dropdown.configure(state="disabled" if running else "readonly")
-        self._mic_dropdown.configure(state="disabled" if running else "readonly")
-        self._output_dropdown.configure(state="disabled" if running else "readonly")
-
-    def _raise_to_front(self) -> None:
-        try:
-            self.lift()
-            self.attributes("-topmost", True)
-            self.after(200, lambda: self.attributes("-topmost", False))
-            self.focus_force()
-        except Exception:
             pass
 
 
@@ -2246,7 +1530,7 @@ class _SettingsModal(ctk.CTkToplevel):
                 0, lambda e=err: self._credit_balance.configure(text=f"Unavailable ({e})")
             )
             return
-        self.after(0, lambda: self._credit_balance.configure(text=bal.label))
+        self.after(0, lambda: self._credit_balance.configure(text="\n".join(bal.lines())))
 
     def _on_save_license(self) -> None:
         """Persist a pasted licence key so a no-Python .exe user can onboard
@@ -2290,7 +1574,7 @@ class _SettingsModal(ctk.CTkToplevel):
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                bal = loop.run_until_complete(credits.redeem(code))
+                result = loop.run_until_complete(credits.redeem(code))
             finally:
                 loop.close()
         except Exception as err:  # includes CreditsError, already in English
@@ -2301,20 +1585,20 @@ class _SettingsModal(ctk.CTkToplevel):
                 ),
             )
             return
+        bal = result.balance
         self.after(0, lambda: self._voucher_var.set(""))
+        # Say which wallet was topped up: video credit or voice minutes.
         self.after(
             0,
             lambda: self._voucher_status.configure(
-                text="Redeemed ✓", text_color="#22c55e"
+                text=f"✓ {result.message}", text_color="#22c55e"
             ),
         )
-        self.after(0, lambda: self._credit_balance.configure(text=bal.label))
-        # Push the new balance to the main window so the Live guard sees it.
+        self.after(0, lambda: self._credit_balance.configure(text="\n".join(bal.lines())))
+        # Push the new balances to the main window so the Live guard sees them.
         with suppress(Exception):
             self._parent._credit_seconds = bal.seconds
-            self.after(
-                0, lambda: self._parent._credit_var.set(f"Credit: {bal.label}")
-            )
+            self.after(0, lambda: self._parent._show_balance(bal))
 
     def _on_save_fal(self) -> None:
         """Persist (or clear) the fal key. Optional — an empty box just means the
@@ -2396,12 +1680,17 @@ class _SettingsModal(ctk.CTkToplevel):
 
 def launch(voice_only: bool = False) -> None:
     """Entrypoint used by `swap gui`. With voice_only=True, opens a
-    stripped single-purpose window for live voice cloning only — no
-    face, no camera, no Decart connection.
+    small window that only runs the voice changer — no face, no camera,
+    no video session.
     """
     print(f"[gui] starting swap-cli GUI (voice_only={voice_only})", flush=True)
     try:
-        app: ctk.CTk = VoiceOnlyGUI() if voice_only else SwapGUI()
+        if voice_only:
+            from .gui_voice_only import VoiceOnlyGUI
+
+            app: ctk.CTk = VoiceOnlyGUI()
+        else:
+            app = SwapGUI()
     except Exception:
         import traceback
 

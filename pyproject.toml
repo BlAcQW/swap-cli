@@ -11,8 +11,7 @@ keywords = [
     "video",
     "decart",
     "lucy",
-    "voice-conversion",
-    "rvc",
+    "voice-changer",
     "obs",
     "real-time",
     "ai",
@@ -77,6 +76,11 @@ dependencies = [
     # OBS Virtual Camera (Win/Mac) + v4l2loopback (Linux). Driver itself is
     # installed out-of-band (user runs OBS Studio installer once).
     "pyvirtualcam>=0.13",
+    # Voice changer: microphone capture + playback into a virtual audio cable.
+    # The Windows and macOS wheels bundle the PortAudio library; Linux needs
+    # the system package (`apt install libportaudio2`). Imported lazily, so a
+    # machine without PortAudio still runs everything except voice.
+    "sounddevice>=0.4.6",
 ]
 
 [project.urls]
@@ -92,36 +96,12 @@ dev = [
     "ruff>=0.5",
     "mypy>=1.10",
 ]
-# Optional voice-cloning extra. Sprint 14e: voice = RVC only (OpenVoice
-# removed). Only installed when the user explicitly opts in via
-# `swap voices install`. PyTorch + the RVC stack is ~3 GB; never pulled
-# in the base install.
-#
-# rvc-python (0.1.5, latest) pins fairseq==0.12.2 and numpy<=1.23.5 —
-# both unresolvable on modern stacks. `swap voices install` installs
-# rvc-python with --no-deps + a modern fairseq from git, after seeding
-# the runtime deps it actually uses (faiss, pyworld, omegaconf, …) at
-# modern versions that resolve. See voice_ops.install_voice_deps().
-voice = [
-    "torch>=2.2",
-    "torchaudio>=2.2",
-    "sounddevice>=0.4",
-    "librosa>=0.10",
-    "soundfile>=0.12",
-    "huggingface-hub>=0.20",
-]
-
 [project.scripts]
 swap = "swap_cli.cli:app"
 
 [build-system]
 requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
-
-[tool.hatch.metadata]
-# Allow direct git+ references in optional-dependencies (OpenVoice isn't on
-# PyPI under a stable distribution name; we install from MyShell's repo).
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/swap_cli"]

@@ -27,6 +27,7 @@ import httpx
 
 from . import config
 from .license import BACKEND_URL, explain
+from .voice_wallet import VoiceWallet, format_voice_time, parse_wallet, to_seconds
 
 # Short: these calls sit in front of the user pressing Live, and a slow backend
 # should surface quickly rather than look like a hang.
@@ -41,9 +42,20 @@ class CreditsError(RuntimeError):
     having something to show the user.
     """
 
-    def __init__(self, code: str, message: str | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str | None = None,
+        *,
+        status: int | None = None,
+        details: Any = None,
+    ) -> None:
         super().__init__(message or explain(code))
         self.code = code
+        # HTTP status and the envelope's `details` (e.g. `{required, available}`
+        # on insufficient_voice_credit). Informational — callers branch on code.
+        self.status = status
+        self.details = details
 
 
 @dataclass(frozen=True)
@@ -51,12 +63,55 @@ class Balance:
     tokens: int
     tokens_per_sec: float
     seconds: int
+    # Voice minutes — a separate wallet. None when the server didn't report one
+    # (a backend from before voice minutes existed), so the UI can hide it.
+    voice: VoiceWallet | None = None
 
     @property
     def label(self) -> str:
         """Human-facing remaining time. Customers think in call minutes, never
         tokens, so the token count is never shown on its own."""
         return format_duration(self.seconds)
+
+    @property
+    def video_label(self) -> str:
+        return f"Video: {self.label} left"
+
+    def lines(self) -> list[str]:
+        """Both wallets, one line each, for anywhere the balance is shown."""
+        out = [self.video_label]
+        if self.voice is not None:
+            out.append(self.voice.label())
+        return out
+
+
+@dataclass(frozen=True)
+class Redemption:
+    """What a voucher did: which wallet it topped up, by how much, and the
+    balances afterwards."""
+
+    kind: str  # "swap" (video) or "voice"
+    credited_seconds: int | None
+    balance: Balance
+
+    @property
+    def message(self) -> str:
+        """`Added 20 min of voice. Voice: 20 min left · expires 13 Jan`."""
+        credited = self.credited_seconds
+        if self.kind == "voice":
+            added = (
+                f"Added {format_voice_time(credited)} of voice."
+                if credited
+                else "Voice minutes added."
+            )
+            voice = self.balance.voice
+            return f"{added} {voice.label()}" if voice is not None else added
+        added = (
+            f"Added {format_duration(credited)} of video credit."
+            if credited
+            else "Credit added."
+        )
+        return f"{added} {self.balance.video_label}"
 
 
 @dataclass(frozen=True)
@@ -94,57 +149,68 @@ def _auth() -> dict[str, str]:
 
 
 async def _post(
-    path: str, payload: dict[str, Any] | None = None, timeout: float | None = None
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float | None = None,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """POST to a CLI endpoint and unwrap the `{success, data}` envelope.
 
     `timeout` overrides the default for the slow Eden signalling calls, which
-    may wait while a runner boots."""
+    may wait while a runner boots. `client` reuses a caller's connection pool
+    (the voice changer keeps one open for the whole session)."""
     body = {**_auth(), **(payload or {})}
     url = f"{BACKEND_URL}/api/cli/{path}"
     try:
-        async with httpx.AsyncClient(timeout=timeout or TIMEOUT_S) as client:
-            response = await client.post(url, json=body)
+        if client is not None:
+            response = await client.post(url, json=body, timeout=timeout or TIMEOUT_S)
+        else:
+            async with httpx.AsyncClient(timeout=timeout or TIMEOUT_S) as own:
+                response = await own.post(url, json=body)
     except httpx.RequestError as err:
         raise CreditsError("network", f"Couldn't reach the credit server: {err}") from err
+    return unwrap(response.status_code, _json_or_none(response))
 
+
+def _json_or_none(response: httpx.Response) -> Any:
     try:
-        parsed = response.json()
+        return response.json()
     except Exception:  # HTML error page from a proxy, empty body, …
-        parsed = None
+        return None
 
+
+def unwrap(status: int, parsed: Any) -> dict[str, Any]:
+    """`{success, data}` envelope → data, or CreditsError carrying the server's
+    code, HTTP status and details."""
     if not isinstance(parsed, dict):
-        raise CreditsError("server_error", f"Unexpected reply (HTTP {response.status_code})")
+        raise CreditsError("server_error", f"Unexpected reply (HTTP {status})", status=status)
 
-    if response.status_code >= 300 or parsed.get("success") is False:
-        code = parsed.get("error") or f"http_{response.status_code}"
-        raise CreditsError(str(code))
+    if status >= 300 or parsed.get("success") is False:
+        code = parsed.get("error") or f"http_{status}"
+        raise CreditsError(str(code), status=status, details=parsed.get("details"))
 
     data = parsed.get("data")
     return data if isinstance(data, dict) else {}
 
 
-async def balance() -> Balance:
-    data = await _post("balance")
-    return Balance(
-        tokens=int(data.get("tokens", 0)),
-        tokens_per_sec=float(data.get("tokensPerSec", 1) or 1),
-        seconds=int(data.get("seconds", 0)),
-    )
-
-
-async def redeem(code: str) -> Balance:
-    """Redeem a voucher. Raises CreditsError with the reason on failure.
+async def post_registered(
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """`_post`, but a device the licence hasn't seen yet gets registered.
 
     A brand-new device (fresh `swap setup`) isn't registered against the licence
-    yet, so the read-only redeem auth rejects it with `machine_not_registered`.
-    Instead of making the user run `swap doctor` first, we register the device
-    with a validate on that specific error and retry once — so `setup → redeem`
-    just works.
+    yet, so the read-only auth rejects it with `machine_not_registered`. Instead
+    of making the user run `swap doctor` first, we register the device with a
+    validate on that specific error and retry once — so `setup → redeem` just
+    works.
     """
-    payload = {"code": code.strip().upper()}
+    extra = {"client": client} if client is not None else {}
     try:
-        data = await _post("voucher/redeem", payload)
+        return await _post(path, payload, **extra)
     except CreditsError as err:
         if err.code != "machine_not_registered":
             raise
@@ -156,11 +222,56 @@ async def redeem(code: str) -> Balance:
             raise CreditsError("server_error", str(lic_err)) from lic_err
         if not status.valid:
             raise CreditsError(status.reason) from err
-        data = await _post("voucher/redeem", payload)
+        return await _post(path, payload, **extra)
+
+
+def _tokens_per_sec(data: dict[str, Any]) -> float:
+    try:
+        return float(data.get("tokensPerSec", 1) or 1)
+    except (TypeError, ValueError):
+        return 1.0
+
+
+async def balance() -> Balance:
+    data = await _post("balance")
     return Balance(
-        tokens=int(data.get("balance", 0)),
-        tokens_per_sec=float(data.get("tokensPerSec", 1) or 1),
-        seconds=int(data.get("seconds", 0)),
+        tokens=to_seconds(data.get("tokens", 0)),
+        tokens_per_sec=_tokens_per_sec(data),
+        seconds=to_seconds(data.get("seconds", 0)),
+        voice=parse_wallet(data.get("voice")),
+    )
+
+
+# Which wallets this app understands. The server treats a redeem without this
+# list as coming from an old app and refuses voice vouchers with
+# `app_update_required`, so the old app never silently swallows voice minutes.
+REDEEM_WALLETS = ("swap", "voice")
+
+
+async def redeem(code: str) -> Redemption:
+    """Redeem a voucher (video or voice). Raises CreditsError on failure."""
+    payload = {"code": code.strip().upper(), "wallets": list(REDEEM_WALLETS)}
+    data = await post_registered("voucher/redeem", payload)
+    kind = str(data.get("kind") or "swap").strip().lower()
+    per_sec = _tokens_per_sec(data)
+    swap_seconds = to_seconds(data.get("seconds", 0))
+    # `balance` is the wallet that was credited: swap tokens for a video
+    # voucher, voice seconds for a voice voucher.
+    tokens = (
+        to_seconds(data.get("balance", 0))
+        if kind != "voice"
+        else round(swap_seconds * per_sec)
+    )
+    credited = data.get("credited")
+    return Redemption(
+        kind=kind,
+        credited_seconds=to_seconds(credited) if credited is not None else None,
+        balance=Balance(
+            tokens=tokens,
+            tokens_per_sec=per_sec,
+            seconds=swap_seconds,
+            voice=parse_wallet(data.get("voice")),
+        ),
     )
 
 

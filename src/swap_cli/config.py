@@ -34,6 +34,28 @@ _WRITE_LOCK = threading.RLock()
 _REPLACE_RETRIES = 10
 _REPLACE_BACKOFF_SEC = 0.05
 
+# Voice ↔ video sync. The changed voice is heard SYNC_DELAY seconds after it
+# was spoken, so the call's video is held back to match. Clamped on load and on
+# save so a hand-edited file can't produce a 0 s or a 60 s delay.
+VOICE_SYNC_DELAY_DEFAULT = 5.0
+VOICE_SYNC_DELAY_RANGE = (2.0, 10.0)
+VOICE_SYNC_OFFSET_RANGE = (-1.5, 1.5)  # seconds; positive = video later
+
+
+def _clamp(value: Any, default: float, bounds: tuple[float, float]) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return default
+    low, high = bounds
+    return float(min(max(value, low), high))
+
+
+def clamp_sync_delay(value: Any) -> float:
+    return _clamp(value, VOICE_SYNC_DELAY_DEFAULT, VOICE_SYNC_DELAY_RANGE)
+
+
+def clamp_sync_offset(value: Any) -> float:
+    return _clamp(value, 0.0, VOICE_SYNC_OFFSET_RANGE)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -43,19 +65,21 @@ class Config:
     decart_api_key: str | None
     license_cached_at: int | None  # unix seconds; for offline grace
     license_cached_valid_until: int | None  # unix seconds
-    # Voice cloning preferences (sprint 13). All optional — older config files
-    # without these fields load fine. voice_enabled is the sticky toggle state.
+    # Voice changer preferences. All optional — older config files without
+    # these fields load fine, and keys from the old local voice cloning
+    # (voice_engine, voice_fast) are ignored. voice_enabled is the sticky toggle;
+    # last_voice_id is a server voice id assigned to the licence.
     voice_enabled: bool = False
     last_voice_id: str | None = None
     last_microphone: int | None = None
     last_voice_output: int | None = None
-    # Sprint 14e: voice path is RVC-only. Field kept for forward
-    # compatibility (future engines: Applio, GPT-SoVITS).
-    voice_engine: str = "rvc"
-    # Sprint 14i: when True, the streaming engine sets index_rate=0
-    # (skip Faiss retrieval). Trades timbre quality for big speedup —
-    # essential on weak GPUs or when using voices with huge .index files.
-    voice_fast: bool = False
+    # Ask the server to strip background noise before converting each phrase.
+    voice_remove_noise: bool = False
+    # Hold the call's video back so lips match the changed voice (only while
+    # the voice changer runs alongside video). Delay and fine-tune in seconds.
+    voice_sync: bool = True
+    voice_sync_delay: float = VOICE_SYNC_DELAY_DEFAULT
+    voice_sync_offset: float = 0.0
     # Sprint 15: per-frame watermark removal. The Decart "AI Generated"
     # badge roams the frame, so removal runs template-match + inpaint on
     # every frame. All optional — older config files load fine. None = never
@@ -147,8 +171,10 @@ def load() -> Config:
         last_voice_id=_clean(data.get("last_voice_id")),
         last_microphone=_int_or_none(data.get("last_microphone")),
         last_voice_output=_int_or_none(data.get("last_voice_output")),
-        voice_engine=_clean(data.get("voice_engine")) or "rvc",
-        voice_fast=bool(data.get("voice_fast", False)),
+        voice_remove_noise=data.get("voice_remove_noise") is True,
+        voice_sync=data.get("voice_sync") is not False,
+        voice_sync_delay=clamp_sync_delay(data.get("voice_sync_delay")),
+        voice_sync_offset=clamp_sync_offset(data.get("voice_sync_offset")),
         remove_watermark=(
             None if data.get("remove_watermark") is None else bool(data["remove_watermark"])
         ),
@@ -189,10 +215,16 @@ def save(cfg: Config) -> Path:
         body.append(f"last_microphone = {cfg.last_microphone}")
     if cfg.last_voice_output is not None:
         body.append(f"last_voice_output = {cfg.last_voice_output}")
-    if cfg.voice_engine and cfg.voice_engine != "rvc":
-        body.append(f'voice_engine = "{_escape(cfg.voice_engine)}"')
-    if cfg.voice_fast:
-        body.append("voice_fast = true")
+    if cfg.voice_remove_noise:
+        body.append("voice_remove_noise = true")
+    if not cfg.voice_sync:
+        body.append("voice_sync = false")
+    sync_delay = clamp_sync_delay(cfg.voice_sync_delay)
+    if sync_delay != VOICE_SYNC_DELAY_DEFAULT:
+        body.append(f"voice_sync_delay = {sync_delay}")
+    sync_offset = clamp_sync_offset(cfg.voice_sync_offset)
+    if sync_offset != 0.0:
+        body.append(f"voice_sync_offset = {sync_offset}")
     if cfg.remove_watermark is not None:
         body.append(f"remove_watermark = {'true' if cfg.remove_watermark else 'false'}")
     if cfg.watermark_template:
@@ -281,8 +313,10 @@ def _update_locked(**kwargs: Any) -> Config:
         last_voice_id=kwargs.get("last_voice_id", current.last_voice_id),
         last_microphone=kwargs.get("last_microphone", current.last_microphone),
         last_voice_output=kwargs.get("last_voice_output", current.last_voice_output),
-        voice_engine=kwargs.get("voice_engine", current.voice_engine),
-        voice_fast=kwargs.get("voice_fast", current.voice_fast),
+        voice_remove_noise=kwargs.get("voice_remove_noise", current.voice_remove_noise),
+        voice_sync=kwargs.get("voice_sync", current.voice_sync),
+        voice_sync_delay=kwargs.get("voice_sync_delay", current.voice_sync_delay),
+        voice_sync_offset=kwargs.get("voice_sync_offset", current.voice_sync_offset),
         remove_watermark=kwargs.get("remove_watermark", current.remove_watermark),
         watermark_template=kwargs.get("watermark_template", current.watermark_template),
         watermark_method=kwargs.get("watermark_method", current.watermark_method),

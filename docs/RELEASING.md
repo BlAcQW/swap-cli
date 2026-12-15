@@ -53,8 +53,9 @@ re-create the PyPI publisher binding if it's ever lost.
 ### The Windows exe
 
 - The build is defined by `packaging/swap-gui.spec` (onefile, `console=True`,
-  launches the GUI via `packaging/entry_gui.py`). The `voice` extra is excluded
-  so the exe stays small.
+  launches the GUI via `packaging/entry_gui.py`). It bundles sounddevice and
+  its PortAudio DLL for the voice changer; the workflow runs
+  `swap-cli.exe --self-test` after building, which fails if the DLL is missing.
 - It is **built on Windows only** — PyInstaller does not cross-compile, so this
   cannot be produced from the Linux/Mac dev box. To smoke-test the spec without
   cutting a tag, run the workflow manually (Actions → *Build Windows exe* →
