@@ -126,28 +126,65 @@ def is_shim_input_device(name: str) -> bool:
     return any(needle in n for needle in _INPUT_SHIM_NEEDLES)
 
 
+# The recording side of a virtual audio cable carries what swap itself plays
+# into the cable. Using it as the microphone would feed the changed voice back
+# into the changer (an endless, paid loop) and never hear the customer.
+_CABLE_INPUT_NEEDLES = (
+    "cable output",
+    "vb-audio",
+    "blackhole",
+    "voicemeeter",
+    "virtual cable",
+)
+
+
+def is_virtual_cable_input(name: str) -> bool:
+    """True if this input device is a virtual cable's recording side."""
+    n = name.lower()
+    return any(needle in n for needle in _CABLE_INPUT_NEEDLES)
+
+
+def default_input_index() -> int | None:
+    """The system's default microphone (sounddevice index), or None."""
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        index = sd.default.device[0]
+        return int(index) if index is not None and int(index) >= 0 else None
+    except Exception:  # no audio stack, or no default set
+        return None
+
+
 def pick_input_device(preferred_index: int | None = None) -> dict | None:
-    """Pick the user's default microphone.
+    """Pick the user's microphone. Never a virtual cable.
 
     Order of preference:
-      1. preferred_index — even if it's a shim, the user explicitly asked for it.
-      2. First non-shim input device (skips Microsoft Sound Mapper, Primary Sound,
+      1. preferred_index — even if it's a shim, the user explicitly asked for
+         it (but never a virtual cable: that is always a mistake).
+      2. The system's default microphone, if it is a real one.
+      3. First real input device (skips Microsoft Sound Mapper, Primary Sound,
          Stereo Mix, etc. — these route to silence on modern Windows).
-      3. First input device of any kind, as a last resort (better something
-         than nothing).
+      4. Any input that isn't a virtual cable, as a last resort.
+    Returns None when the only inputs are virtual cables.
     """
     inputs, _outputs = list_audio_devices()
-    if not inputs:
+    usable = [d for d in inputs if not is_virtual_cable_input(str(d.get("name", "")))]
+    if not usable:
         return None
     if preferred_index is not None:
-        for dev in inputs:
+        for dev in usable:
             if dev.get("index") == preferred_index:
                 return dev
 
-    real_inputs = [d for d in inputs if not is_shim_input_device(str(d.get("name", "")))]
+    real_inputs = [d for d in usable if not is_shim_input_device(str(d.get("name", "")))]
+    default = default_input_index()
+    if default is not None:
+        for dev in real_inputs:
+            if dev.get("index") == default:
+                return dev
     if real_inputs:
         return real_inputs[0]
-    return inputs[0]
+    return usable[0]
 
 
 def resolve_voice_devices(
