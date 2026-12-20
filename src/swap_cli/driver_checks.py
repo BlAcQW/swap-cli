@@ -1,7 +1,8 @@
 """Driver checks for `swap doctor`: virtual camera and virtual audio cable.
 
-Pure filesystem / import-spec probes — nothing here opens a device or imports
-a native library, so doctor stays fast and can't crash on a missing driver.
+Filesystem / import-spec probes, plus a read-only list of sound devices for
+the audio cable. Nothing here opens a device, and every probe swallows its own
+errors, so doctor stays fast and can't crash on a missing driver.
 """
 
 from __future__ import annotations
@@ -115,11 +116,42 @@ def check_obs_vcam() -> Check:
     )
 
 
+VB_CABLE_URL = "https://vb-audio.com/Cable/"
+
+
+def _vb_cable_folders() -> list[Path]:
+    return [Path("C:/Program Files/VB/CABLE"), Path("C:/Program Files (x86)/VB/CABLE")]
+
+
+def _vb_cable_folder_exists() -> bool:
+    return any(p.exists() for p in _vb_cable_folders())
+
+
+def _cable_device_name() -> str | None:
+    """The virtual cable as Windows/macOS lists it right now, or None. Raises
+    if the device list can't be read at all."""
+    from . import voice_router
+
+    _, outputs = voice_router.list_audio_devices()
+    cable = voice_router.detect_virtual_cable_in_devices(outputs)
+    return str(cable.get("name")) if cable else None
+
+
 def check_audio_cable() -> Check:
     """Detect a virtual audio cable so the voice changer can route the
-    changed voice into Zoom / OBS / Discord. Hint depends on platform.
+    changed voice into Meet / Zoom / WhatsApp.
+
+    "Ready" means the cable is listed as a sound device — what the voice
+    changer actually needs. On Windows an installed VB-Cable only appears after
+    a restart, so an installed-but-missing cable asks for one.
     """
     if sys.platform == "darwin":
+        try:
+            name = _cable_device_name()
+        except Exception:  # doctor must never crash
+            name = None
+        if name:
+            return Check(ok=True, label=f"{name} ready")
         if Path("/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver").exists():
             return Check(ok=True, label="BlackHole 2ch installed")
         if Path("/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver").exists():
@@ -131,16 +163,24 @@ def check_audio_cable() -> Check:
         )
 
     if sys.platform == "win32":
-        candidates = [
-            Path("C:/Program Files/VB/CABLE"),
-            Path("C:/Program Files (x86)/VB/CABLE"),
-        ]
-        if any(p.exists() for p in candidates):
-            return Check(ok=True, label="VB-Cable installed")
+        try:
+            name = _cable_device_name()
+        except Exception:  # can't list devices: fall back to the install folder
+            if _vb_cable_folder_exists():
+                return Check(ok=True, label="VB-Cable installed")
+            return Check(ok=False, label="VB-Cable not installed", hint=VB_CABLE_URL)
+        if name:
+            return Check(ok=True, label=f"VB-Cable ready ({name})")
+        if _vb_cable_folder_exists():
+            return Check(
+                ok=False,
+                label="VB-Cable installed but not active",
+                hint="restart Windows so the CABLE Input / CABLE Output devices appear",
+            )
         return Check(
             ok=False,
             label="VB-Cable not installed",
-            hint="https://vb-audio.com/Cable/",
+            hint=f"{VB_CABLE_URL} — extract the zip, run setup as administrator, restart",
         )
 
     # Linux: PulseAudio's `module-null-sink` or PipeWire equivalents work.
