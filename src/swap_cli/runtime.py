@@ -305,11 +305,14 @@ async def run_session(opts: RunOptions) -> None:
         )
 
     spec = provider.frame_spec(opts)
+    # Lip sync only: measures how late the swapped picture really is.
+    meter = _latency_meter_for(opts)
     camera = CameraTrack(
         device=opts.camera_device,
         width=spec.width,
         height=spec.height,
         fps=spec.fps,
+        on_frame=meter.on_camera if meter is not None else None,
     )
     print(f"[runtime] camera opened on device {opts.camera_device}", flush=True)
 
@@ -335,7 +338,9 @@ async def run_session(opts: RunOptions) -> None:
     # Read by the Display every frame: holds the virtual camera back while the
     # voice changer runs in sync mode (0 before it starts and after it stops).
     voice_box: list[Any] = [None]
-    video_delay = _video_delay_for(opts, voice_box)
+    video_delay = _video_delay_for(
+        opts, voice_box, measured=meter.latency if meter is not None else None
+    )
 
     # Hand the caller a thread-safe stop function. The GUI's Stop button
     # calls this from the tk main thread; we schedule quit_event.set() on
@@ -386,6 +391,7 @@ async def run_session(opts: RunOptions) -> None:
                 on_display_ready=opts.on_display_ready,
                 on_first_frame=_on_first_frame,
                 video_delay=video_delay,
+                motion_tap=meter.on_output if meter is not None else None,
             ),
             notify=notify,
             quit_event=quit_event,
@@ -495,15 +501,32 @@ def _sync_delay(opts: RunOptions) -> float | None:
     return clamp_sync_delay(opts.voice_sync_delay)
 
 
-def _video_delay_for(opts: RunOptions, voice_box: list[Any]) -> Callable[[], float] | None:
+def _latency_meter_for(opts: RunOptions) -> Any:
+    """A live engine-delay meter when lip sync is on (else None: no per-frame
+    work at all). It learns how late the swapped picture really is on this
+    computer and connection, so lips match without the fine-tune slider."""
+    if _sync_delay(opts) is None:
+        return None
+    from .engine_latency import LatencyMeter
+
+    return LatencyMeter(announce=lambda message: print(message, flush=True))
+
+
+def _video_delay_for(
+    opts: RunOptions,
+    voice_box: list[Any],
+    measured: Callable[[], float | None] | None = None,
+) -> Callable[[], float] | None:
     """How long the virtual camera holds frames back, read per frame.
 
     Aims for max(0, D - engine latency + offset) while the voice changer is
     actually running (devices open, converting) and 0 otherwise — so video is
-    never delayed without a voice to wait for. The hold moves there gradually
-    (HoldRamp), so the call's video slows or speeds up briefly instead of
-    freezing for seconds when voice starts or jumping when it stops. None when
-    sync is off: the Display then behaves exactly as before.
+    never delayed without a voice to wait for. The engine latency is the one
+    `measured` during this call once it has a reading, else the per-engine
+    guess. The hold moves there gradually (HoldRamp), so the call's video slows
+    or speeds up briefly instead of freezing for seconds when voice starts or
+    jumping when it stops. None when sync is off: the Display then behaves
+    exactly as before.
     """
     delay = _sync_delay(opts)
     if delay is None:
@@ -520,7 +543,11 @@ def _video_delay_for(opts: RunOptions, voice_box: list[Any]) -> Callable[[], flo
             return ramp.step(0.0)
         live = opts.voice_sync_offset_live
         offset = live() if live is not None else opts.voice_sync_offset
-        return ramp.step(video_hold(delay, engine, clamp_sync_offset(offset)))
+        latency = None
+        if measured is not None:
+            with suppress(Exception):  # a broken meter falls back to the guess
+                latency = measured()
+        return ramp.step(video_hold(delay, engine, clamp_sync_offset(offset), latency))
 
     return _hold
 
@@ -616,6 +643,7 @@ def _on_remote_stream(
     on_display_ready: Callable[[Any], None] | None = None,
     on_first_frame: Callable[[], None] | None = None,
     video_delay: Callable[[], float] | None = None,
+    motion_tap: Callable[[Any, float], None] | None = None,
 ) -> None:
     record_path = record if record is not None else None
     if record is not None and not record.is_absolute():
@@ -634,6 +662,7 @@ def _on_remote_stream(
         show_window=show_window,
         on_first_frame=on_first_frame,
         video_delay=video_delay,
+        motion_tap=motion_tap,
     )
     disp.start()
     display_box[0] = disp

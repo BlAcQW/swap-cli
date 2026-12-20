@@ -6,10 +6,13 @@ import asyncio
 import fractions
 import sys
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Final
 
 import av
 import cv2
+import numpy as np
 from aiortc import VideoStreamTrack
 
 VIDEO_CLOCK_RATE: Final = 90_000  # standard for video tracks
@@ -33,8 +36,19 @@ class CameraTrack(VideoStreamTrack):
 
     kind = "video"
 
-    def __init__(self, *, device: int = 0, width: int, height: int, fps: int) -> None:
+    def __init__(
+        self,
+        *,
+        device: int = 0,
+        width: int,
+        height: int,
+        fps: int,
+        on_frame: Callable[[np.ndarray, float], None] | None = None,
+    ) -> None:
         super().__init__()
+        # Sees each captured BGR frame and when it was read (lip sync's
+        # engine-delay meter). Never allowed to break capture.
+        self._on_frame = on_frame
         self._cap = cv2.VideoCapture(device, _platform_backend())
         if not self._cap.isOpened():
             raise RuntimeError(f"Could not open camera device {device}")
@@ -63,6 +77,9 @@ class CameraTrack(VideoStreamTrack):
         ok, frame = await asyncio.to_thread(self._cap.read)
         if not ok or frame is None:
             raise RuntimeError("Camera read failed — is another app using the webcam?")
+        if self._on_frame is not None:
+            with suppress(Exception):
+                self._on_frame(frame, time.monotonic())
 
         # OpenCV is BGR; aiortc/PyAV want a known pixel format.
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

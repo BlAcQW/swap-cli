@@ -364,3 +364,10 @@ async def test_stop_closes_the_worker_before_the_driver() -> None:
     disp._vcam_worker = _W()
     await disp.stop()
     assert order == ["worker", "driver"]
+
+
+def test_a_measured_engine_delay_replaces_the_guess() -> None:
+    assert video_hold(5.0, "vidu", 0.0, measured_s=1.5) == pytest.approx(3.5)
+    assert video_hold(5.0, "vidu", 0.5, measured_s=1.5) == pytest.approx(4.0)
+    assert video_hold(5.0, "vidu", 0.0, measured_s=None) == pytest.approx(3.8)
+    assert video_hold(1.0, "eden", 0.0, measured_s=2.0) == 0.0

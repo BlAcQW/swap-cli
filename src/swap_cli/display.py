@@ -44,8 +44,12 @@ class Display:
         show_window: bool = True,
         on_first_frame: callable | None = None,  # type: ignore[valid-type]
         video_delay: callable | None = None,  # type: ignore[valid-type]
+        motion_tap: callable | None = None,  # type: ignore[valid-type]
     ) -> None:
         self._track = track
+        # Sees each swapped frame and when it arrived (lip sync's engine-delay
+        # meter, engine_latency.py). Never allowed to break the stream.
+        self._motion_tap = motion_tap
         self._record_path = record_path
         self._on_quit = on_quit
         self._virtual_camera = virtual_camera
@@ -151,6 +155,9 @@ class Display:
             while not self._stopped.is_set():
                 frame = await self._track.recv()
                 bgr = frame.to_ndarray(format="bgr24")
+                if self._motion_tap is not None:
+                    with suppress(Exception):
+                        self._motion_tap(bgr, self._clock())
                 self._latest_raw_bgr = bgr  # keep the un-cleaned frame for W capture
                 if self._on_first_frame is not None:
                     callback, self._on_first_frame = self._on_first_frame, None

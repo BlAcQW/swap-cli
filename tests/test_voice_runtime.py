@@ -199,6 +199,31 @@ def test_the_hold_eases_in_rather_than_freezing_the_video(ramp_clock) -> None:  
     assert hold() == pytest.approx(2.0)
 
 
+def test_lip_sync_uses_the_measured_engine_delay_once_there_is_one(ramp_clock) -> None:  # type: ignore[no-untyped-def]
+    box: list = [_Alive()]
+    reading: dict = {"s": None}
+    hold = runtime._video_delay_for(_sync_opts(), box, measured=lambda: reading["s"])
+    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 1.2)  # not measured yet: the guess
+    reading["s"] = 1.45  # e.g. a slower home connection than our test server
+    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 1.45)
+
+
+def test_a_broken_meter_falls_back_to_the_guess(ramp_clock) -> None:  # type: ignore[no-untyped-def]
+    def boom() -> float:
+        raise RuntimeError("meter broke")
+
+    hold = runtime._video_delay_for(_sync_opts(), [_Alive()], measured=boom)
+    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 1.2)
+
+
+def test_the_delay_is_only_measured_when_lip_sync_is_on() -> None:
+    from swap_cli.engine_latency import LatencyMeter
+
+    assert isinstance(runtime._latency_meter_for(_sync_opts()), LatencyMeter)
+    assert runtime._latency_meter_for(_sync_opts(voice_sync=False)) is None
+    assert runtime._latency_meter_for(_opts()) is None
+
+
 def test_engine_latency_and_offsets(ramp_clock) -> None:  # type: ignore[no-untyped-def]
     box: list = [_Alive()]
     eden = runtime._video_delay_for(_sync_opts(provider="eden"), box)

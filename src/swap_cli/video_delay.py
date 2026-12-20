@@ -31,10 +31,16 @@ MAX_BYTES = 256 * 1024 * 1024  # hard ceiling on buffered video, whatever the fr
 MAX_RAMP_RATE = 0.5  # seconds of hold change per second (≤ 1 s per 2 s)
 
 
-def video_hold(delay_s: float, engine: str | None, offset_s: float = 0.0) -> float:
+def video_hold(
+    delay_s: float, engine: str | None, offset_s: float = 0.0, measured_s: float | None = None
+) -> float:
     """Seconds to hold each frame: max(0, D - engine latency + user offset).
-    A positive offset makes the video later."""
-    latency = ENGINE_LATENCY_S.get((engine or "").strip().lower(), DEFAULT_ENGINE_LATENCY_S)
+    The engine latency is the one measured during this call (engine_latency.py)
+    when there is one, else the per-engine guess. A positive offset makes the
+    video later."""
+    latency = measured_s
+    if latency is None:
+        latency = ENGINE_LATENCY_S.get((engine or "").strip().lower(), DEFAULT_ENGINE_LATENCY_S)
     return max(0.0, delay_s - latency + offset_s)
 
 
