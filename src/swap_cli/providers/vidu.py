@@ -10,6 +10,7 @@ and hands the app that session's credentials. The app then:
 Vidu replaces only the person and keeps the room, from the reference photo
 alone; switching reference mid-session is one control message, no new session.
 Measured 2026-12-10: first edited frame ~4 s after joining, 20 fps, 1364x768.
+Measured 2026-12-20: the edited person follows the camera ~1.2 s late (p90 1.3 s).
 """
 
 from __future__ import annotations

@@ -23,7 +23,8 @@ import numpy as np
 
 # How long each engine takes to show lips after the camera saw them, roughly.
 # The video already lags by this much, so it needs that much less holding back.
-ENGINE_LATENCY_S = {"vidu": 0.8, "eden": 0.5, "decart": 0.3, "fal": 0.3}
+# Vidu measured 2026-12-20 (person jumps, 25 samples): median 1.19 s, p90 1.30 s.
+ENGINE_LATENCY_S = {"vidu": 1.2, "eden": 0.5, "decart": 0.3, "fal": 0.3}
 DEFAULT_ENGINE_LATENCY_S = 0.3
 JPEG_QUALITY = 85
 MAX_BYTES = 256 * 1024 * 1024  # hard ceiling on buffered video, whatever the frames

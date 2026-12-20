@@ -183,8 +183,8 @@ def test_video_is_held_only_while_the_voice_track_runs(ramp_clock) -> None:  # t
     box[0].running = False  # track exists, devices not open yet (review #6)
     assert _settled(hold, ramp_clock) == 0.0
     box[0].running = True
-    # Vidu shows lips ~0.8 s late already.
-    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 0.8)
+    # Vidu shows lips ~1.2 s late already (measured 2026-12-20).
+    assert _settled(hold, ramp_clock) == pytest.approx(5.0 - 1.2)
     box[0].running = False  # voice stopped for good: back to live video
     assert _settled(hold, ramp_clock) == 0.0
 

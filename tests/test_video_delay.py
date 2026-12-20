@@ -156,8 +156,8 @@ def test_hold_ramps_instead_of_stepping() -> None:
 
 @pytest.mark.parametrize(
     "engine,offset,expected",
-    [("vidu", 0.0, 4.2), ("eden", 0.0, 4.5), ("decart", 0.0, 4.7), ("fal", 0.0, 4.7),
-     ("unknown", 0.0, 4.7), (None, 0.0, 4.7), ("VIDU", 0.5, 4.7), ("eden", -1.5, 3.0)],
+    [("vidu", 0.0, 3.8), ("eden", 0.0, 4.5), ("decart", 0.0, 4.7), ("fal", 0.0, 4.7),
+     ("unknown", 0.0, 4.7), (None, 0.0, 4.7), ("VIDU", 0.5, 4.3), ("eden", -1.5, 3.0)],
 )
 def test_hold_is_delay_minus_engine_latency_plus_offset(engine, offset, expected) -> None:  # type: ignore[no-untyped-def]
     assert video_hold(5.0, engine, offset) == pytest.approx(expected)
