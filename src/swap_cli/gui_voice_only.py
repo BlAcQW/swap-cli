@@ -25,10 +25,13 @@ from .gui_voice import (
     voice_labels,
     wallet_colour,
 )
+from .gui_windows import SwitchableWindow
 from .version import __version__
 from .voice_choices import CUSTOM_VOICE_HINT, OWN_LIVE_HINT
 from .voice_client import VoiceCatalog, VoiceOption
 from .voice_wallet import VoiceWallet
+
+FULL_APP_LINK = "← Full app"
 
 
 def _check_licence() -> str | None:
@@ -45,7 +48,7 @@ def _check_licence() -> str | None:
     return None
 
 
-class VoiceOnlyGUI(ctk.CTk):
+class VoiceOnlyGUI(SwitchableWindow, ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"swap voice {__version__}")
@@ -76,13 +79,22 @@ class VoiceOnlyGUI(ctk.CTk):
     def _build_ui(self) -> None:
         outer = ctk.CTkFrame(self, fg_color="transparent")
         outer.pack(fill="both", expand=True, padx=20, pady=18)
-        ctk.CTkLabel(outer, text="Voice changer · live", anchor="w",
-                     font=ctk.CTkFont(size=18, weight="bold")).pack(fill="x", pady=(0, 4))
+        title = ctk.CTkFrame(outer, fg_color="transparent")
+        title.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(title, text="Voice changer · live", anchor="w",
+                     font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
+        self._full_app_btn = ctk.CTkButton(
+            title, text=FULL_APP_LINK, height=24, width=10, corner_radius=6,
+            fg_color="transparent", hover_color="#1f2937", text_color="#38bdf8",
+            font=ctk.CTkFont(size=11), command=self._open_full_app,
+        )
+        self._full_app_btn.pack(side="right")
         ctk.CTkLabel(
             outer,
             text="Speak normally: each phrase is changed to your chosen voice and "
             "played into the virtual cable. Pick that cable as the microphone in "
-            "Zoom / Meet / Discord. Uses voice minutes.",
+            "Zoom / Meet / Discord. Uses voice minutes only — no face swap, so "
+            "your video credit is never touched.",
             anchor="w", justify="left", text_color="#6b7280", wraplength=410,
         ).pack(fill="x", pady=(0, 12))
 
@@ -296,7 +308,17 @@ class VoiceOnlyGUI(ctk.CTk):
         for box in (self._voice_dropdown, self._mic_dropdown, self._output_dropdown):
             box.configure(state="disabled" if running else "readonly")
         self._noise_switch.configure(state="disabled" if running else "normal")
+        self._full_app_btn.configure(state="disabled" if running else "normal")
         self._listen.set_busy(running)  # the mic would pick the sample up
+
+    def _open_full_app(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            self._status_var.set("Stop the voice changer first, then open the full app.")
+            return
+        from .gui_windows import FULL, switch_to
+
+        self._listen.stop()
+        switch_to(self, FULL)
 
     # ── voucher ───────────────────────────────────────────────────────
 

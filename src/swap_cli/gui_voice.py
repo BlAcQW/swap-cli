@@ -29,6 +29,7 @@ TEST_HINT = (
     "Test voice: say one sentence and hear it back through your speakers. "
     "Uses voice minutes."
 )
+VOICE_ONLY_LINK = "Voice only (no video) →"
 
 # ── pure helpers (unit-tested) ────────────────────────────────────────────
 
@@ -91,11 +92,13 @@ class VoicePanel:
         set_status: Callable[[str], None],
         is_live: Callable[[], bool],
         on_testing: Callable[[bool], None],
+        on_voice_only: Callable[[], None] | None = None,
     ) -> None:
         self._schedule = schedule
         self._set_status = set_status
         self._is_live = is_live
         self._on_testing = on_testing
+        self._on_voice_only = on_voice_only
         self.catalog: VoiceCatalog | None = None
         self._labels: dict[str, VoiceOption] = {}
         self._test_stop: Callable[[], None] | None = None
@@ -107,7 +110,19 @@ class VoicePanel:
     def _build(self, parent: Any) -> None:
         row = ctk.CTkFrame(parent, fg_color="transparent")
         row.pack(fill="x", pady=(14, 0))
-        ctk.CTkLabel(row, text="Voice", anchor="w", font=ctk.CTkFont(size=11)).pack(anchor="w")
+        header = ctk.CTkFrame(row, fg_color="transparent")
+        header.pack(fill="x")
+        ctk.CTkLabel(header, text="Voice", anchor="w",
+                     font=ctk.CTkFont(size=11)).pack(side="left")
+        # Voice without Live: Live opens a face-swap session and spends video
+        # credit, the voice-only window spends voice minutes only.
+        self._voice_only_btn = ctk.CTkButton(
+            header, text=VOICE_ONLY_LINK, height=22, width=10, corner_radius=6,
+            fg_color="transparent", hover_color="#1f2937", text_color="#38bdf8",
+            font=ctk.CTkFont(size=11), command=self._open_voice_only,
+        )
+        if self._on_voice_only is not None:
+            self._voice_only_btn.pack(side="right")
 
         self._collapsed = ctk.CTkFrame(row, fg_color="transparent")
         ctk.CTkLabel(
@@ -275,11 +290,26 @@ class VoicePanel:
     def set_session_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
         for widget in (self._enable_btn, self._disable_btn, self._test_btn,
-                       self._refresh_btn, self._noise_switch):
+                       self._refresh_btn, self._noise_switch, self._voice_only_btn):
             widget.configure(state=state)
         self._dropdown.configure(state="disabled" if running else "readonly")
         self.sync.set_session_running(running)
         self._listen.set_busy(running)  # the call's mic would pick the sample up
+
+    def is_testing(self) -> bool:
+        return self._test_thread is not None and self._test_thread.is_alive()
+
+    def _open_voice_only(self) -> None:
+        if self._on_voice_only is None:
+            return
+        if self._is_live():
+            self._set_status("Stop Live first, then open Voice only.")
+            return
+        if self.is_testing():
+            self._set_status("Stop the voice test first, then open Voice only.")
+            return
+        self._listen.stop()
+        self._on_voice_only()
 
     # ── test voice ────────────────────────────────────────────────────
 
@@ -362,6 +392,7 @@ class VoicePanel:
             hover_color="#dc2626" if testing else "#0284c7",
         )
         self._disable_btn.configure(state="disabled" if testing else "normal")
+        self._voice_only_btn.configure(state="disabled" if testing else "normal")
         self._dropdown.configure(state="disabled" if testing else "readonly")
         self._listen.set_busy(testing)  # the test's mic would pick the sample up
         self._on_testing(testing)

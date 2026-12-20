@@ -37,8 +37,11 @@ def main() -> None:
         raise SystemExit(self_test())
 
     from swap_cli.gui import launch
+    from swap_cli.gui_windows import VOICE, first_window
 
-    launch()
+    # `swap-cli.exe --voice` (e.g. a second desktop shortcut) opens the
+    # voice-only window, like `swap gui --voice`.
+    launch(voice_only=first_window(sys.argv[1:]) == VOICE)
 
 
 if __name__ == "__main__":

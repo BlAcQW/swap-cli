@@ -21,6 +21,7 @@ from PIL import Image
 
 from . import config, license
 from .devices import CameraDevice, enumerate_cameras
+from .gui_windows import SwitchableWindow
 from .runtime import DEFAULT_PROMPT, RunOptions, run_session
 from .version import __version__
 
@@ -129,7 +130,7 @@ def apply_license_key_update(new_key: str) -> None:
     )
 
 
-class SwapGUI(ctk.CTk):
+class SwapGUI(SwitchableWindow, ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"swap-cli {__version__} · live deepfake")
@@ -502,6 +503,7 @@ class SwapGUI(ctk.CTk):
             on_testing=lambda testing: self._live_btn.configure(
                 state="disabled" if testing else "normal"
             ),
+            on_voice_only=self._open_voice_only,
         )
 
         # Action buttons row — lives in the pinned bottom bar so Live/Stop
@@ -1190,6 +1192,13 @@ class SwapGUI(ctk.CTk):
         with suppress(Exception):
             self._voice_panel.set_session_running(running)
 
+    def _open_voice_only(self) -> None:
+        """Swap this window for the voice-only one (the panel has already
+        checked nothing is live or testing)."""
+        from .gui_windows import VOICE, switch_to
+
+        switch_to(self, VOICE)
+
     def _raise_to_front(self) -> None:
         """Flash the window topmost for one beat so it's visible at startup."""
         try:
@@ -1681,11 +1690,28 @@ class _SettingsModal(ctk.CTkToplevel):
 def launch(voice_only: bool = False) -> None:
     """Entrypoint used by `swap gui`. With voice_only=True, opens a
     small window that only runs the voice changer — no face, no camera,
-    no video session.
+    no video session. Each window has a link that swaps it for the other.
     """
+    from .gui_windows import FULL, VOICE, run_windows
+
     print(f"[gui] starting swap-cli GUI (voice_only={voice_only})", flush=True)
     try:
-        if voice_only:
+        run_windows(VOICE if voice_only else FULL, _open_window)
+    except Exception:
+        import traceback
+
+        print("[gui] mainloop crashed:", flush=True)
+        traceback.print_exc()
+        raise
+    print("[gui] mainloop returned", flush=True)
+
+
+def _open_window(window: str) -> ctk.CTk:
+    """Build the full app or the voice-only window."""
+    from .gui_windows import VOICE
+
+    try:
+        if window == VOICE:
             from .gui_voice_only import VoiceOnlyGUI
 
             app: ctk.CTk = VoiceOnlyGUI()
@@ -1703,13 +1729,5 @@ def launch(voice_only: bool = False) -> None:
         except EOFError:
             pass
         raise
-    print("[gui] entering mainloop", flush=True)
-    try:
-        app.mainloop()
-    except Exception:
-        import traceback
-
-        print("[gui] mainloop crashed:", flush=True)
-        traceback.print_exc()
-        raise
-    print("[gui] mainloop returned", flush=True)
+    print(f"[gui] entering mainloop ({window})", flush=True)
+    return app
