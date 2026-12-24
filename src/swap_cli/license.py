@@ -81,6 +81,9 @@ _REASON_TEXT = {
     "voice_not_assigned": (
         "that voice is no longer on your licence — pick another voice from the list"
     ),
+    "voice_unsupported": (
+        "this server doesn't have the voice changer yet — ask support, or update the app"
+    ),
     "no_voices_assigned": (
         "no voice has been set up for your licence yet — contact support to get one"
     ),

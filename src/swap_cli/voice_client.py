@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import credits
+from . import credits, license
 from .credits import CreditsError
 from .license import BACKEND_URL
 from .voice_wallet import VoiceWallet, parse_iso, parse_wallet, to_seconds
@@ -139,8 +139,23 @@ def _parse_voice(item: dict[str, Any]) -> VoiceOption:
 
 async def list_voices(client: httpx.AsyncClient | None = None) -> VoiceCatalog:
     """The voices assigned to this licence plus its voice minutes."""
-    data = await credits.post_registered("voice/list", client=client)
+    try:
+        data = await credits.post_registered("voice/list", client=client)
+    except CreditsError as err:
+        raise _plain_list_error(err) from err
     return parse_catalog(data)
+
+
+def _plain_list_error(err: CreditsError) -> CreditsError:
+    """A reply that isn't our JSON (an HTML error page, an empty body) says
+    nothing useful as "Unexpected reply (HTTP 404)"; name what it means."""
+    if err.code != "server_error" or err.status is None:
+        return err
+    if err.status == 404:  # a server from before the voice changer
+        return CreditsError("voice_unsupported", status=404)
+    if err.status >= 500:
+        return CreditsError("server_error", license.explain("server_error"), status=err.status)
+    return err
 
 
 # ── convert ───────────────────────────────────────────────────────────────

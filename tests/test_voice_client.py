@@ -90,6 +90,29 @@ async def test_list_error_keeps_the_server_code() -> None:
     assert str(excinfo.value) == license.explain("license_revoked")
 
 
+async def test_a_server_without_the_voice_changer_says_so() -> None:
+    # An older server has no voice routes: Next.js answers with its HTML 404 page.
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, text="<!DOCTYPE html><html>404</html>")
+
+    async with _client(handler) as client:
+        with pytest.raises(CreditsError) as excinfo:
+            await voice_client.list_voices(client)
+    assert excinfo.value.code == "voice_unsupported"
+    assert "doesn't have the voice changer" in str(excinfo.value)
+
+
+async def test_a_crashing_server_is_a_plain_try_again() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="")
+
+    async with _client(handler) as client:
+        with pytest.raises(CreditsError) as excinfo:
+            await voice_client.list_voices(client)
+    assert excinfo.value.code == "server_error"
+    assert str(excinfo.value) == license.explain("server_error")
+
+
 async def test_list_registers_a_new_device_then_retries(monkeypatch) -> None:
     calls = {"list": 0, "validate": 0}
 
